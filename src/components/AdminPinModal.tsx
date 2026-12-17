@@ -180,7 +180,7 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
                   className="w-full px-3.5 py-2.5 text-center text-lg tracking-widest font-mono font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500"
                 />
                 <span className="block text-[11px] text-slate-500 mt-1 text-center">
-                  (প্রাথমিক ডিফল্ট পিন: <strong>7540</strong> বা ৭৫৪০)
+                  (আপনার নির্ধারিত ৪+ সংখ্যার গোপন পিন দিন)
                 </span>
               </div>
 

@@ -52,8 +52,10 @@
   ],
   "rewrites": [
     { "source": "/manifest.webmanifest", "destination": "/manifest.json" },
+    { "source": "/__/auth/:path*", "destination": "https://gen-lang-client-0368614825.firebaseapp.com/__/auth/:path*" },
+    { "source": "/__/firebase/:path*", "destination": "https://gen-lang-client-0368614825.firebaseapp.com/__/firebase/:path*" },
     {
-      "source": "/((?!api/|assets/|manifest\\.json|manifest\\.webmanifest|sw\\.js|workbox-.*|.*\\..*).*)",
+      "source": "/((?!api/|__/|assets/|manifest\\.json|manifest\\.webmanifest|sw\\.js|workbox-.*|.*\\..*).*)",
       "destination": "/index.html"
     }
   ]

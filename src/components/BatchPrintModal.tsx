@@ -1,10 +1,11 @@
 import React, { useState, useRef } from 'react';
-import { BillRecord, BuildingSettings } from '../types';
+import { BillRecord, JointMeterRecord, BuildingSettings } from '../types';
 import {
   formatCurrency,
   formatNum,
   formatMonthName,
   FLOOR_NAMES_BN,
+  JOINT_GROUPS,
   amountInBengaliWords,
   buildWhatsAppUrl,
   SUPPORT_PHONES_DISPLAY,
@@ -21,6 +22,7 @@ import {
 
 interface BatchPrintModalProps {
   bills: BillRecord[];
+  shared?: JointMeterRecord[];
   settings: BuildingSettings;
   selectedMonth: string;
   isOwner?: boolean;
@@ -29,6 +31,7 @@ interface BatchPrintModalProps {
 
 export const BatchPrintModal: React.FC<BatchPrintModalProps> = ({
   bills,
+  shared = [],
   settings,
   selectedMonth,
   isOwner = false,
@@ -79,8 +82,28 @@ export const BatchPrintModal: React.FC<BatchPrintModalProps> = ({
     );
   }
 
+  const getMatchingSharedForBill = (bill: BillRecord) =>
+    (shared || []).filter(
+      (s) => s.month === bill.month && Array.isArray(s.rooms) && s.rooms.includes(bill.roomNo)
+    );
+
   const buildSingleBillText = (bill: BillRecord) => {
     const floorName = FLOOR_NAMES_BN[bill.floor] || `${bill.floor} তলা`;
+    const matchingShared = getMatchingSharedForBill(bill);
+    const fallbackGroup = JOINT_GROUPS.find((g) => g.rooms.includes(bill.roomNo));
+    const diningDetails =
+      matchingShared.length > 0
+        ? matchingShared
+            .map((rec) => {
+              const roomsList = rec.rooms.map((r) => formatNum(r, useBn)).join(', ');
+              const roomCount = Math.max(1, rec.rooms.length);
+              return `   [${rec.groupName} | রুম: ${roomsList}]\n   [পূর্ব: ${formatNum(rec.prev, useBn)} | বর্তমান: ${formatNum(rec.now, useBn)} | ${formatNum(rec.units, useBn)} u × ${formatCurrency(rec.rate, useBn)} = ${formatCurrency(rec.amount, useBn)} ÷ ${formatNum(roomCount, useBn)} রুম = ${formatCurrency(rec.perRoomShare, useBn)}/রুম]`;
+            })
+            .join('\n')
+        : fallbackGroup
+        ? `   [${fallbackGroup.label} | রুম: ${fallbackGroup.rooms.map((r) => formatNum(r, useBn)).join(', ')} (${formatNum(fallbackGroup.rooms.length, useBn)} রুমে সমান ভাগ)]`
+        : '';
+
     return `*${settings.buildingName} — বাড়ি ভাড়া ও বিদ্যুৎ বিলের রশিদ*
 ------------------------------------
 রুম: ${formatNum(bill.roomNo, useBn)} (${floorName})
@@ -90,11 +113,9 @@ export const BatchPrintModal: React.FC<BatchPrintModalProps> = ({
 ১. মাসিক ঘর ভাড়া: ${formatCurrency(bill.rent, useBn)}
 ২. নিজস্ব বিদ্যুৎ (${formatNum(bill.units, useBn)} ইউনিট @ ${formatCurrency(bill.rate, useBn)}): ${formatCurrency(bill.electricityCost, useBn)}
    [আগের রিডিং: ${formatNum(bill.prev, useBn)} | বর্তমান: ${formatNum(bill.now, useBn)}]
-৩. ডাইনিং মিটার ভাগ: ${formatCurrency(bill.sharedElectricity, useBn)}
-${bill.other > 0 ? `৪. অন্যান্য (${bill.note || 'চার্জ'}): ${formatCurrency(bill.other, useBn)}\n` : ''}------------------------------------
+৩. ডাইনিং মিটার ভাগ: ${formatCurrency(bill.sharedElectricity, useBn)}${diningDetails ? `\n${diningDetails}` : ''}
+${bill.other > 0 ? `৪. অন্যান্য (${bill.note || 'চার্জ'}): ${formatCurrency(bill.other, useBn)}\n` : bill.note ? `নোটিশ: ${bill.note}\n` : ''}------------------------------------
 *সর্বমোট বিল: ${formatCurrency(bill.total, useBn)}*
-*জমা: ${formatCurrency(bill.paid, useBn)}*
-*বকেয়া: ${formatCurrency(bill.due, useBn)}*
 ------------------------------------
 ধন্যবাদান্তে,
 ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.includes('পরিচালক') ? settings.landlordTitle : 'কর্তৃপক্ষ'})
@@ -106,9 +127,19 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
     const body = subsetBills
       .map((b) => {
         const fl = FLOOR_NAMES_BN[b.floor] || `${b.floor} তলা`;
+        const matchingShared = getMatchingSharedForBill(b);
+        const sharedHint =
+          matchingShared.length > 0
+            ? matchingShared
+                .map(
+                  (rec) =>
+                    `(পূর্ব ${formatNum(rec.prev, useBn)}→${formatNum(rec.now, useBn)}, ÷${formatNum(Math.max(1, rec.rooms.length), useBn)} রুম: ${rec.rooms.map((r) => formatNum(r, useBn)).join(',')})`
+                )
+                .join(' ')
+            : '';
         return `🏠 *রুম ${formatNum(b.roomNo, useBn)}* (${fl}) — ${b.tenantName || 'ভাড়াটিয়া'}
-   ভাড়া: ${formatCurrency(b.rent, useBn)} | বিদ্যুৎ: ${formatCurrency(b.electricityCost, useBn)} | ডাইনিং: ${formatCurrency(b.sharedElectricity, useBn)}${b.other > 0 ? ` | অন্যান্য: ${formatCurrency(b.other, useBn)}` : ''}
-   মোট: *${formatCurrency(b.total, useBn)}* | জমা: ${formatCurrency(b.paid, useBn)} | বকেয়া: ${formatCurrency(b.due, useBn)}`;
+   ভাড়া: ${formatCurrency(b.rent, useBn)} | বিদ্যুৎ: ${formatCurrency(b.electricityCost, useBn)} | ডাইনিং: ${formatCurrency(b.sharedElectricity, useBn)}${sharedHint ? ` ${sharedHint}` : ''}${b.other > 0 ? ` | অন্যান্য: ${formatCurrency(b.other, useBn)}` : ''}
+   মোট: *${formatCurrency(b.total, useBn)}*`;
       })
       .join('\n--------------------------------\n');
     const footer = `\n================================\n${settings.landlordTitle && !settings.landlordTitle.includes('পরিচালক') ? settings.landlordTitle : 'কর্তৃপক্ষ'}: ${settings.landlordName}\nফোন: ${settings.landlordPhone || SUPPORT_PHONES_DISPLAY}`;
@@ -414,6 +445,17 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                       const floorName = FLOOR_NAMES_BN[bill.floor] || `${bill.floor} তলা`;
                       const singleText = buildSingleBillText(bill);
                       const singleWaUrl = buildWhatsAppUrl(bill.tenantPhone, singleText);
+                      const matchingShared = getMatchingSharedForBill(bill);
+                      const fallbackDiningGroup = JOINT_GROUPS.find((g) =>
+                        g.rooms.includes(bill.roomNo)
+                      );
+                      const totalSharedDividedUnits =
+                        Math.round(
+                          matchingShared.reduce(
+                            (sum, rec) => sum + rec.units / Math.max(1, rec.rooms.length),
+                            0
+                          ) * 100
+                        ) / 100;
 
                       return (
                         <div
@@ -521,8 +563,38 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                                   </td>
                                 </tr>
                                 <tr>
-                                  <td className="py-1 px-1.5 font-medium">৩. ডাইনিং সাব-মিটার ভাগ</td>
-                                  <td className="py-1 px-1.5 text-center text-slate-500">সমান ভাগ</td>
+                                  <td className="py-1 px-1.5">
+                                    <div className="font-medium">৩. ডাইনিং সাব-মিটার ভাগ</div>
+                                    {matchingShared.length > 0 ? (
+                                      <div className="mt-0.5 space-y-0.5 text-[8.5px] sm:text-[9px] text-slate-600 leading-tight">
+                                        {matchingShared.map((rec) => {
+                                          const roomsList = rec.rooms
+                                            .map((r) => formatNum(r, useBn))
+                                            .join(', ');
+                                          const roomCount = Math.max(1, rec.rooms.length);
+                                          return (
+                                            <div key={rec.id}>
+                                              <div className="font-mono">
+                                                বর্তমান {formatNum(rec.now, useBn)} · পূর্ব {formatNum(rec.prev, useBn)} ({formatNum(rec.units, useBn)}u×{formatCurrency(rec.rate, useBn)}={formatCurrency(rec.amount, useBn)})
+                                              </div>
+                                              <div className="font-mono font-semibold text-slate-700">
+                                                ভাগ ({roomsList}): ÷{formatNum(roomCount, useBn)} রুম = {formatCurrency(rec.perRoomShare, useBn)}/রুম
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : fallbackDiningGroup ? (
+                                      <div className="text-[8.5px] text-slate-500 leading-tight">
+                                        রুম ({fallbackDiningGroup.rooms.map((r) => formatNum(r, useBn)).join(', ')}) · {formatNum(fallbackDiningGroup.rooms.length, useBn)} রুমে সমান ভাগ
+                                      </div>
+                                    ) : null}
+                                  </td>
+                                  <td className="py-1 px-1.5 text-center font-mono text-[10px] text-slate-600 tabular-nums">
+                                    {matchingShared.length > 0
+                                      ? `${formatNum(totalSharedDividedUnits, useBn)} u`
+                                      : 'সমান ভাগ'}
+                                  </td>
                                   <td className="py-1 px-1.5 text-right font-mono font-bold tabular-nums">
                                     {formatCurrency(bill.sharedElectricity, useBn)}
                                   </td>
@@ -546,27 +618,17 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                                     {formatCurrency(bill.total, useBn)}
                                   </td>
                                 </tr>
-                                <tr className="border-t border-slate-200">
-                                  <td colSpan={2} className="py-0.5 px-1.5 text-right text-emerald-800 font-semibold">
-                                    জমা:
-                                  </td>
-                                  <td className="py-0.5 px-1.5 text-right font-mono font-bold tabular-nums text-emerald-700">
-                                    {formatCurrency(bill.paid, useBn)}
-                                  </td>
-                                </tr>
-                                <tr className="border-t border-slate-300 font-bold bg-amber-50/60">
-                                  <td colSpan={2} className="py-0.5 px-1.5 text-right text-amber-900">
-                                    বকেয়া:
-                                  </td>
-                                  <td className="py-0.5 px-1.5 text-right font-mono tabular-nums text-red-600">
-                                    {formatCurrency(bill.due, useBn)}
-                                  </td>
-                                </tr>
                               </tfoot>
                             </table>
                           </div>
 
                           <div>
+                            {bill.other <= 0 && bill.note && bill.note.trim() && (
+                              <div className="mt-1 text-[9.5px] text-slate-700 bg-amber-50/70 px-1.5 py-0.5 rounded border border-amber-200 truncate">
+                                <strong>নোটিশ: </strong>
+                                <span>{bill.note}</span>
+                              </div>
+                            )}
                             <div className="mt-1.5 text-[10px] text-slate-600 bg-slate-50 px-1.5 py-1 rounded border border-slate-200 truncate">
                               কথায়: <strong>{amountInBengaliWords(bill.total)}</strong>
                             </div>

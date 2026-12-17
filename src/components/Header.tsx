@@ -1,5 +1,5 @@
 import React from 'react';
-import { Building2, Plus, Settings, Smartphone, Share2, Lock, ShieldCheck, User, LogOut, LogIn, Sparkles, Headphones } from 'lucide-react';
+import { Building2, Plus, Settings, Smartphone, Share2, Lock, ShieldCheck, User, LogOut, LogIn, Headphones } from 'lucide-react';
 import { AuthSession } from '../types';
 import { APP_NAME, APP_LOGO } from '../constants';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -120,10 +120,10 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             onClick={onOpenSettings}
             className="px-3 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
-            title="সেটিংস, Gemini API Key ও ক্লাউড ব্যাকআপ"
+            title="সেটিংস ও ক্লাউড ব্যাকআপ"
           >
             <Settings className="w-3.5 h-3.5" />
-            <span>সেটিংস ও AI Key</span>
+            <span>সেটিংস ও ব্যাকআপ</span>
           </button>
         </nav>
 
@@ -347,9 +347,9 @@ export const Header: React.FC<HeaderProps> = ({
         </button>
         <button
           onClick={onOpenSettings}
-          className="px-2.5 py-1.5 rounded whitespace-nowrap text-indigo-300 font-semibold bg-indigo-950/60 border border-indigo-700/40"
+          className="px-2.5 py-1.5 rounded whitespace-nowrap text-slate-300 hover:text-white"
         >
-          সেটিংস / AI Key
+          সেটিংস
         </button>
         
         {/* Auth in Mobile bar */}

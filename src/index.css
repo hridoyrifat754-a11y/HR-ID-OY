@@ -150,6 +150,26 @@ textarea {
     min-height: 144mm !important;
     padding: 12px !important;
   }
+
+  /* 35-room A4 portrait utility bill sheet */
+  .a4-utility-sheet {
+    box-shadow: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    margin: 0 auto !important;
+    width: 100% !important;
+    max-width: 196mm !important;
+    padding: 2mm 3mm !important;
+    background: #ffffff !important;
+  }
+
+  .a4-utility-sheet table th,
+  .a4-utility-sheet table td {
+    padding-top: 2.5px !important;
+    padding-bottom: 2.5px !important;
+    font-size: 8.5pt !important;
+    line-height: 1.15 !important;
+  }
 }
 
 @media screen {

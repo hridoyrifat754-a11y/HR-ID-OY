@@ -48,7 +48,6 @@ import {
   ShieldCheck,
   FileText,
   CreditCard,
-  Sparkles,
   EyeOff,
   Check,
   XCircle,
@@ -70,6 +69,7 @@ interface DashboardViewProps {
   onOpenNewShared: () => void;
   onViewReceipt: (bill: BillRecord) => void;
   onOpenBatchPrint: () => void;
+  onOpenMonthlyUtilitySheet?: () => void;
   onNavigateTab: (tab: string) => void;
   onOpenBulkRoomUpdate: (targetRoomNo?: number) => void;
   onQuickEditRoom: (room: Room) => void;
@@ -107,6 +107,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenNewShared,
   onViewReceipt,
   onOpenBatchPrint,
+  onOpenMonthlyUtilitySheet,
   onNavigateTab,
   onOpenBulkRoomUpdate,
   onQuickEditRoom,
@@ -447,11 +448,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           {onOpenSettings && (
             <button
               onClick={onOpenSettings}
-              className="inline-flex items-center gap-1.5 px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-300 text-xs font-semibold rounded-lg shadow-xs transition-colors"
-              title="নিজস্ব Gemini API Key ও সেটিংস ম্যানেজ করুন"
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-xs font-semibold rounded-lg shadow-xs transition-colors"
+              title="সেটিংস ও ব্যাকআপ ম্যানেজ করুন"
             >
-              <Sparkles className="w-4 h-4 text-indigo-600" />
-              <span>AI Key ও সেটিংস</span>
+              <SlidersHorizontal className="w-4 h-4 text-slate-700" />
+              <span>সেটিংস ও ব্যাকআপ</span>
             </button>
           )}
           {onOpenShare && (
@@ -553,6 +554,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             >
               <Printer className="w-4 h-4" />
               <span>সকল রসিদ A4 (৪×A6) ({formatNum(monthBills.length, useBn)})</span>
+            </button>
+          )}
+          {isOwner && onOpenMonthlyUtilitySheet && (
+            <button
+              onClick={onOpenMonthlyUtilitySheet}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors"
+              title="৩৫টি রুমের বিদ্যুৎ ও অন্যান্য চার্জের মাসিক বিল শিট PDF (বাড়ি ভাড়া ব্যতীত)"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>৩৫ রুম বিল শিট PDF</span>
             </button>
           )}
           {onOpenInstall && (

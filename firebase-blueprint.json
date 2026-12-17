@@ -213,6 +213,20 @@
         "snapshot": { "type": "object" }
       },
       "required": ["id", "label", "createdByUid", "createdAt", "roomsCount", "billsCount", "sharedCount", "snapshot"]
+    },
+    "AdminPinConfigDoc": {
+      "title": "AdminPinConfigDoc",
+      "description": "Salted cryptographic hash of the Admin PIN stored securely in Firestore for cross-device PIN verification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pinSalt": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "pinHash": { "type": "string", "minLength": 64, "maxLength": 128 },
+        "algorithm": { "type": "string", "enum": ["salted-sha256", "pbkdf2-sha256"] },
+        "updatedAt": { "type": "string", "maxLength": 40 },
+        "updatedByUid": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "pinSalt", "pinHash", "algorithm", "updatedAt", "updatedByUid"]
     }
   },
   "firestore": {
@@ -259,6 +273,10 @@
     "/backups/{backupId}": {
       "schema": { "$ref": "#/entities/BackupSnapshotDoc" },
       "description": "Admin cloud backup snapshots for point-in-time restore."
+    },
+    "/adminConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AdminPinConfigDoc" },
+      "description": "Admin-only PIN lock hash configuration for cross-device PIN unlock."
     }
   }
 }

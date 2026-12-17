@@ -1,13 +1,6 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState } from 'react';
 import { AppDatabase, BuildingSettings } from '../types';
 import { getInitialDemoDatabase } from '../constants';
-import {
-  CloudBackupMetadata,
-  saveCloudBackupSnapshot,
-  listCloudBackupSnapshots,
-  deleteCloudBackupSnapshot,
-} from '../services/firestoreService';
-import { auth } from '../firebase';
 import {
   Download,
   Upload,
@@ -21,26 +14,10 @@ import {
   Save,
   RotateCcw,
   Lock,
+  ShieldCheck,
   Cloud,
-  Trash2,
-  Key,
-  Eye,
-  EyeOff,
-  Sparkles,
-  ExternalLink,
-  Copy,
-  CheckCircle2,
-  Send,
+  DatabaseBackup,
 } from 'lucide-react';
-import {
-  getStoredGeminiApiKey,
-  saveStoredGeminiApiKey,
-  clearStoredGeminiApiKey,
-  maskGeminiApiKey,
-  validateGeminiApiKey,
-  generateBuildingAiAssistantResponse,
-} from '../services/geminiService';
-import { formatCurrency, formatNum, formatMonthName } from '../constants';
 
 interface BackupModalProps {
   database: AppDatabase;
@@ -49,9 +26,12 @@ interface BackupModalProps {
   onClose: () => void;
   onResetAllToZero?: () => void;
   isOwner?: boolean;
-  isFirebaseAdmin?: boolean;
   onSyncNow?: () => Promise<{ success: boolean; message: string }>;
   onOpenAdminPin?: () => void;
+  firebaseConnected?: boolean;
+  firebaseUserEmail?: string | null;
+  isFirebaseAdmin?: boolean;
+  onMigrateLegacyToCloud?: () => Promise<{ success: boolean; message: string }>;
 }
 
 export const BackupModal: React.FC<BackupModalProps> = ({
@@ -61,9 +41,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   onClose,
   onResetAllToZero,
   isOwner = true,
-  isFirebaseAdmin = false,
   onSyncNow,
   onOpenAdminPin,
+  firebaseConnected = false,
+  firebaseUserEmail,
+  isFirebaseAdmin = false,
+  onMigrateLegacyToCloud,
 }) => {
   const [settingsForm, setSettingsForm] = useState<BuildingSettings>({
     ...database.settings,
@@ -74,84 +57,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   const [statusNotice, setStatusNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [pendingJsonRestore, setPendingJsonRestore] = useState<AppDatabase | null>(null);
   const [confirmDemoReset, setConfirmDemoReset] = useState(false);
-
-  // Cloud Firestore Snapshot Backups
-  const [cloudBackups, setCloudBackups] = useState<CloudBackupMetadata[]>([]);
-  const [cloudLabel, setCloudLabel] = useState('');
-  const [loadingCloudBackups, setLoadingCloudBackups] = useState(false);
-  const [savingCloudBackup, setSavingCloudBackup] = useState(false);
-  const [pendingCloudRestore, setPendingCloudRestore] = useState<CloudBackupMetadata | null>(null);
-
-  // User's Own Gemini API Key (stored strictly in browser localStorage)
-  const [storedApiKey, setStoredApiKey] = useState<string>(() => getStoredGeminiApiKey());
-  const [apiKeyInput, setApiKeyInput] = useState<string>(() => getStoredGeminiApiKey());
-  const [isEditingKey, setIsEditingKey] = useState<boolean>(() => !getStoredGeminiApiKey());
-  const [showApiKeyText, setShowApiKeyText] = useState<boolean>(false);
-  const [testingKey, setTestingKey] = useState<boolean>(false);
-  const [keyFeedback, setKeyFeedback] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
-
-  // Smart AI Assistant state
-  const [aiPrompt, setAiPrompt] = useState<string>('');
-  const [aiLoading, setAiLoading] = useState<boolean>(false);
-  const [aiResponse, setAiResponse] = useState<string>('');
-  const [aiError, setAiError] = useState<string>('');
-  const [copiedAiReply, setCopiedAiReply] = useState<boolean>(false);
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [migratingLegacy, setMigratingLegacy] = useState(false);
 
   const showNotice = (text: string, type: 'success' | 'error' = 'success') => {
     setStatusNotice({ text, type });
     setTimeout(() => setStatusNotice(null), 4000);
-  };
-
-  const loadCloudBackups = useCallback(async () => {
-    if (!isFirebaseAdmin) return;
-    setLoadingCloudBackups(true);
-    try {
-      const list = await listCloudBackupSnapshots();
-      setCloudBackups(list);
-    } catch (err: any) {
-      showNotice(err?.message || 'ক্লাউড ব্যাকআপ তালিকা লোড করতে সমস্যা হয়েছে।', 'error');
-    } finally {
-      setLoadingCloudBackups(false);
-    }
-  }, [isFirebaseAdmin]);
-
-  useEffect(() => {
-    loadCloudBackups();
-  }, [loadCloudBackups]);
-
-  // Save new Cloud Backup Snapshot to Firestore
-  const handleSaveCloudBackup = async () => {
-    if (!isFirebaseAdmin || !auth.currentUser) {
-      onOpenAdminPin?.();
-      return;
-    }
-    setSavingCloudBackup(true);
-    try {
-      const defaultLabel = `স্ন্যাপশট ${new Date().toLocaleDateString('bn-BD')} (${database.bills.length} বিল)`;
-      const created = await saveCloudBackupSnapshot(
-        cloudLabel.trim() || defaultLabel,
-        database,
-        auth.currentUser.uid
-      );
-      setCloudBackups((prev) => [created, ...prev]);
-      setCloudLabel('');
-      showNotice('Firebase Cloud Firestore-এ ব্যাকআপ সফলভাবে সংরক্ষিত হয়েছে!', 'success');
-    } catch (err: any) {
-      showNotice(err?.message || 'ক্লাউড ব্যাকআপ সংরক্ষণ ব্যর্থ হয়েছে।', 'error');
-    } finally {
-      setSavingCloudBackup(false);
-    }
-  };
-
-  // Delete Cloud Backup Snapshot
-  const handleDeleteCloudBackup = async (id: string) => {
-    try {
-      await deleteCloudBackupSnapshot(id);
-      setCloudBackups((prev) => prev.filter((b) => b.id !== id));
-      showNotice('ক্লাউড ব্যাকআপ মুছে ফেলা হয়েছে।', 'success');
-    } catch (err: any) {
-      showNotice(err?.message || 'মুছে ফেলতে সমস্যা হয়েছে।', 'error');
-    }
   };
 
   // Backup JSON download
@@ -256,140 +167,6 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     setTimeout(() => setSavedSettings(false), 2000);
   };
 
-  const handleSaveApiKey = (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = apiKeyInput.trim();
-    if (!clean) {
-      setKeyFeedback({
-        text: 'অনুগ্রহ করে আপনার Gemini API Key পেস্ট করুন।',
-        type: 'error',
-      });
-      return;
-    }
-    const ok = saveStoredGeminiApiKey(clean);
-    if (!ok) {
-      setKeyFeedback({
-        text: 'ব্রাউজার localStorage-এ সংরক্ষণ করা যায়নি (Private Mode বা Storage বন্ধ থাকতে পারে)।',
-        type: 'error',
-      });
-      return;
-    }
-    setStoredApiKey(clean);
-    setIsEditingKey(false);
-    setShowApiKeyText(false);
-    setAiError('');
-    setKeyFeedback({
-      text: 'আপনার Gemini API Key ব্রাউজারে সফলভাবে সেভ হয়েছে!',
-      type: 'success',
-    });
-  };
-
-  const handleTestApiKey = async () => {
-    const candidate = (isEditingKey ? apiKeyInput : storedApiKey).trim();
-    if (!candidate) {
-      setKeyFeedback({
-        text: 'প্রথমে আপনার Gemini API Key বক্সে লিখুন।',
-        type: 'error',
-      });
-      return;
-    }
-    setTestingKey(true);
-    setKeyFeedback(null);
-    const res = await validateGeminiApiKey(candidate);
-    setTestingKey(false);
-    if (res.ok) {
-      saveStoredGeminiApiKey(candidate);
-      setStoredApiKey(candidate);
-      setApiKeyInput(candidate);
-      setIsEditingKey(false);
-      setAiError('');
-      setKeyFeedback({
-        text: 'API Key যাচাই সফল! Gemini AI সংযোগ সক্রিয় রয়েছে।',
-        type: 'success',
-      });
-    } else {
-      setKeyFeedback({
-        text: res.error || 'API Key যাচাই করা যায়নি।',
-        type: 'error',
-      });
-    }
-  };
-
-  const handleDeleteApiKey = () => {
-    clearStoredGeminiApiKey();
-    setStoredApiKey('');
-    setApiKeyInput('');
-    setIsEditingKey(true);
-    setAiResponse('');
-    setAiError('');
-    setKeyFeedback({
-      text: 'সংরক্ষিত Gemini API Key ব্রাউজার থেকে মুছে ফেলা হয়েছে।',
-      type: 'success',
-    });
-  };
-
-  const buildSafeAiContextSummary = () => {
-    const useBn = database.settings.useBengaliDigits;
-    const currentMonth = new Date().toISOString().slice(0, 7);
-    const monthBills = database.bills.filter((b) => b.month === currentMonth);
-    const monthShared = database.shared.filter((s) => s.month === currentMonth);
-
-    const lines = [
-      `ভবন: ${database.settings.buildingName}`,
-      `কর্তৃপক্ষ: ${database.settings.landlordName} (${database.settings.landlordPhone})`,
-      `মাস: ${formatMonthName(currentMonth, useBn)}`,
-      `মোট রুম সংখ্যা: ${formatNum(35, useBn)} (২য় হতে ৭ম তলা)`,
-      `ডিফল্ট বিদ্যুৎ দর: ${formatNum(database.settings.defaultUnitRate, useBn)} টাকা/ইউনিট`,
-      `যৌথ ডাইনিং ও বাথরুম সাব-মিটার নিয়ম: রুম ৭ হতে ৩৪ (২৮টি রুম) অনুযায়ী সমানভাগে বণ্টিত।`,
-    ];
-
-    if (isOwner) {
-      const occupied = database.rooms.filter((r) => r.isOccupied).length;
-      const totalBilled = monthBills.reduce((s, b) => s + b.total, 0);
-      const totalPaid = monthBills.reduce((s, b) => s + b.paid, 0);
-      const totalDue = monthBills.reduce((s, b) => s + b.due, 0);
-      const sharedTotal = monthShared.reduce((s, x) => s + x.amount, 0);
-      lines.push(
-        `ভাড়াটিয়া রুম: ${formatNum(occupied, useBn)}টি সক্রিয়, ${formatNum(35 - occupied, useBn)}টি খালি`,
-        `চলতি মাসের মোট বিল: ${formatCurrency(totalBilled, useBn)}`,
-        `মোট আদায়: ${formatCurrency(totalPaid, useBn)}, মোট বকেয়া: ${formatCurrency(totalDue, useBn)}`,
-        `চলতি মাসের যৌথ ডাইনিং মিটার খরচ: ${formatCurrency(sharedTotal, useBn)}`
-      );
-    } else {
-      lines.push('নোট: সাধারণ দর্শক মোডে ব্যক্তিগত ভাড়াটিয়ার তথ্য গোপন রাখা হয়েছে।');
-    }
-
-    return lines.join('\n');
-  };
-
-  const handleRunAiAssistant = async (overridePrompt?: string) => {
-    const query = (overridePrompt ?? aiPrompt).trim();
-    if (!query) {
-      setAiError('অনুগ্রহ করে আপনার প্রশ্ন বা কাজের নির্দেশনা লিখুন।');
-      return;
-    }
-    if (!storedApiKey) {
-      setIsEditingKey(true);
-      setAiError('AI সহায়তা ব্যবহার করতে প্রথমে উপরে আপনার নিজের ফ্রি Gemini API Key সেভ করুন।');
-      return;
-    }
-    if (overridePrompt) setAiPrompt(overridePrompt);
-    setAiLoading(true);
-    setAiError('');
-    const res = await generateBuildingAiAssistantResponse({
-      prompt: query,
-      contextSummary: buildSafeAiContextSummary(),
-      apiKeyOverride: storedApiKey,
-    });
-    setAiLoading(false);
-    if (res.ok && res.text) {
-      setAiResponse(res.text);
-    } else {
-      if (res.needsKey) setIsEditingKey(true);
-      setAiError(res.error || 'AI উত্তর তৈরি করা যায়নি।');
-    }
-  };
-
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
       <div className="relative w-full max-w-2xl bg-white rounded-xl shadow-2xl border border-slate-200 overflow-hidden my-4 sm:my-6 max-h-[94dvh] flex flex-col">
@@ -398,7 +175,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
         <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 sm:py-4 bg-slate-900 text-white shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <SettingsIcon className="w-5 h-5 text-blue-400 shrink-0" />
-            <h3 className="font-bold text-sm sm:text-base truncate">সেটিংস, Gemini API Key ও ব্যাকআপ</h3>
+            <h3 className="font-bold text-sm sm:text-base truncate">সেটিংস ও ব্যাকআপ</h3>
           </div>
           <button
             onClick={onClose}
@@ -422,249 +199,6 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               {statusNotice.text}
             </div>
           )}
-
-          {/* User's Own Gemini API Key (BYO Key in localStorage) + Smart Assistant */}
-          <div className="p-4 bg-gradient-to-br from-indigo-50/90 via-white to-sky-50/80 border border-indigo-200 rounded-xl space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-sm font-bold text-indigo-950">
-                <Key className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span>ব্যক্তিগত Gemini API Key (নিজস্ব ব্যবহার)</span>
-              </div>
-              {storedApiKey ? (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-md text-[11px] font-bold">
-                  <CheckCircle2 className="w-3 h-3" />
-                  সংযুক্ত ({maskGeminiApiKey(storedApiKey)})
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 bg-amber-100 text-amber-900 border border-amber-300 rounded-md text-[11px] font-bold">
-                  API Key সেট করা নেই
-                </span>
-              )}
-            </div>
-
-            {!storedApiKey && (
-              <div className="p-3 bg-white border border-indigo-200/80 rounded-lg text-xs text-slate-700 space-y-1.5 leading-relaxed">
-                <div className="font-bold text-indigo-900">
-                  ফ্রি Gemini API Key কীভাবে পাবেন ও ব্যবহার করবেন:
-                </div>
-                <p>
-                  ১.{' '}
-                  <a
-                    href="https://aistudio.google.com/apikey"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-blue-700 hover:underline font-bold"
-                  >
-                    <span>Google AI Studio (aistudio.google.com/apikey)</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>{' '}
-                  থেকে সম্পূর্ণ বিনামূল্যে আপনার নিজের API Key তৈরি করে কপি করুন।
-                </p>
-                <p>
-                  ২. নিচের বক্সে Key-টি বসিয়ে <strong>সংরক্ষণ করুন</strong> চাপুন। আপনার Key কেবল আপনার ব্রাউজারের <code className="px-1 bg-slate-100 rounded">localStorage</code>-এ সেভ থাকবে।
-                </p>
-              </div>
-            )}
-
-            {keyFeedback && (
-              <div
-                className={`px-3 py-2 rounded-lg text-xs font-semibold border ${
-                  keyFeedback.type === 'success'
-                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
-                    : 'bg-rose-50 border-rose-300 text-rose-900'
-                }`}
-              >
-                {keyFeedback.text}
-              </div>
-            )}
-
-            {isEditingKey || !storedApiKey ? (
-              <form onSubmit={handleSaveApiKey} className="space-y-2.5">
-                <div className="relative">
-                  <input
-                    type={showApiKeyText ? 'text' : 'password'}
-                    value={apiKeyInput}
-                    onChange={(e) => setApiKeyInput(e.target.value)}
-                    placeholder="AIzaSy... আপনার Gemini API Key এখানে পেস্ট করুন"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="w-full pr-10 pl-3 py-2.5 text-xs font-mono bg-white border border-indigo-300 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowApiKeyText((v) => !v)}
-                    className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-700 p-1"
-                    title={showApiKeyText ? 'লুকান' : 'দেখুন'}
-                  >
-                    {showApiKeyText ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="submit"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold transition-colors"
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>API Key সংরক্ষণ করুন</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleTestApiKey}
-                    disabled={testingKey}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-50 text-indigo-800 border border-indigo-300 rounded-lg text-xs font-bold transition-colors disabled:opacity-60"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${testingKey ? 'animate-spin' : ''}`} />
-                    <span>{testingKey ? 'যাচাই হচ্ছে...' : 'সংযোগ যাচাই (Test)'}</span>
-                  </button>
-                  {storedApiKey && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setApiKeyInput(storedApiKey);
-                        setIsEditingKey(false);
-                        setKeyFeedback(null);
-                      }}
-                      className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold"
-                    >
-                      বাতিল
-                    </button>
-                  )}
-                </div>
-              </form>
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-white border border-indigo-200 rounded-lg text-xs">
-                <div className="font-mono text-slate-700 truncate">
-                  {showApiKeyText ? storedApiKey : maskGeminiApiKey(storedApiKey)}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setShowApiKeyText((v) => !v)}
-                    className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-semibold inline-flex items-center gap-1"
-                  >
-                    {showApiKeyText ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                    <span>{showApiKeyText ? 'লুকান' : 'দেখুন'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleTestApiKey}
-                    disabled={testingKey}
-                    className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded font-semibold"
-                  >
-                    {testingKey ? 'যাচাই হচ্ছে...' : 'Test'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setApiKeyInput(storedApiKey);
-                      setIsEditingKey(true);
-                      setKeyFeedback(null);
-                    }}
-                    className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded font-semibold"
-                  >
-                    পরিবর্তন
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDeleteApiKey}
-                    className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-semibold inline-flex items-center gap-1"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    <span>মুছুন</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <p className="text-[11px] text-slate-500 leading-relaxed">
-              নিরাপত্তা নোট: আপনার API Key শুধুমাত্র এই ডিভাইসের ব্রাউজারে সেভ থাকে এবং সরাসরি আপনার ব্রাউজার থেকে Gemini API-তে ব্যবহৃত হয়। তাই পাবলিক বা অন্যের কম্পিউটারে ব্যবহার করলে কাজ শেষে "মুছুন" চাপুন। (API Key ছাড়াও অ্যাপের সব মূল ভাড়া ও বিলিং ফিচার সম্পূর্ণ চালু থাকবে।)
-            </p>
-
-            {/* Optional Smart Bengali Assistant powered by user's key */}
-            <div className="pt-2.5 border-t border-indigo-200/70 space-y-2.5">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-900">
-                <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                <span>স্মার্ট বাংলা AI সহায়ক (নোটিশ ও বিল সারাংশ)</span>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  'এই মাসের ভাড়া ও বিদ্যুৎ বিল জমা দেওয়ার একটি ভদ্র নোটিশ লিখে দাও।',
-                  'বকেয়া বিল পরিশোধের জন্য সংক্ষিপ্ত হোয়াটসঅ্যাপ রিমাইন্ডার মেসেজ লিখে দাও।',
-                  'রুম ৭–৩৪ যৌথ ডাইনিং সাব-মিটারের হিসাবের নিয়ম সহজভাবে ব্যাখ্যা করে দাও।',
-                ].map((preset, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    disabled={aiLoading}
-                    onClick={() => handleRunAiAssistant(preset)}
-                    className="px-2.5 py-1 bg-white hover:bg-indigo-50 border border-indigo-200 text-indigo-800 rounded-lg text-[11px] font-medium transition-colors text-left"
-                  >
-                    {idx === 0
-                      ? '📝 মাসিক ভাড়ার নোটিশ'
-                      : idx === 1
-                      ? '💬 বকেয়া রিমাইন্ডার'
-                      : '⚡ ডাইনিং মিটার নিয়ম'}
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={aiPrompt}
-                  onChange={(e) => setAiPrompt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleRunAiAssistant();
-                    }
-                  }}
-                  placeholder="যেকোনো প্রশ্ন বা বাংলা নোটিশ লেখার নির্দেশ দিন..."
-                  className="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleRunAiAssistant()}
-                  disabled={aiLoading}
-                  className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 text-white rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{aiLoading ? 'লিখছে...' : 'AI-কে বলুন'}</span>
-                </button>
-              </div>
-
-              {aiError && (
-                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-800 font-medium">
-                  {aiError}
-                </div>
-              )}
-
-              {aiResponse && (
-                <div className="p-3 bg-white border border-indigo-200 rounded-lg space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold text-indigo-900">AI উত্তর:</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(aiResponse);
-                        setCopiedAiReply(true);
-                        setTimeout(() => setCopiedAiReply(false), 2000);
-                      }}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 rounded text-[11px] font-semibold"
-                    >
-                      {copiedAiReply ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                      <span>{copiedAiReply ? 'কপি হয়েছে' : 'কপি'}</span>
-                    </button>
-                  </div>
-                  <div className="text-xs text-slate-800 whitespace-pre-wrap leading-relaxed">
-                    {aiResponse}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
 
           {/* Staged JSON File Restore Confirmation */}
           {pendingJsonRestore && (
@@ -698,135 +232,79 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             </div>
           )}
 
-          {/* Firebase Cloud Backup & Point-in-Time Restore */}
+          {/* PIN-Secured Persistent Firebase Cloud Sync & Data Status */}
           {isOwner && (
             <div className="p-4 bg-gradient-to-br from-slate-900 to-slate-800 text-white rounded-xl border border-slate-700 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-sm font-bold text-cyan-300">
-                  <Cloud className="w-4 h-4 text-cyan-400" />
-                  <span>Firebase Cloud Firestore ব্যাকআপ ও রিস্টোর</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-bold text-emerald-300">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  <span>Firebase Online Cloud Sync ও সংরক্ষণ</span>
                 </div>
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-bold border ${
+                    firebaseConnected && isFirebaseAdmin
+                      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
+                      : 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+                  }`}
+                >
+                  <Cloud className="w-3 h-3" />
+                  <span>
+                    {firebaseConnected && isFirebaseAdmin
+                      ? 'Firestore সংযুক্ত'
+                      : 'লোকাল / অপেক্ষমাণ'}
+                  </span>
+                </span>
+              </div>
+
+              {firebaseUserEmail && isFirebaseAdmin && (
+                <div className="text-[11px] text-sky-200 bg-slate-800/80 border border-slate-700 rounded-lg px-2.5 py-1.5">
+                  ক্লাউড অ্যাকাউন্ট: <span className="font-mono font-bold">{firebaseUserEmail}</span>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                আপনার সকল রুম ({database.rooms.filter((r) => r.isOccupied).length} দখলকৃত / ৩৫), বিল ({database.bills.length}টি) এবং ডাইনিং মিটার ({database.shared.length}টি) তথ্য পিন-সুরক্ষিত অবস্থায় নিরাপদে সংরক্ষিত রয়েছে।
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 {onSyncNow && (
                   <button
                     type="button"
+                    disabled={syncingNow || migratingLegacy}
                     onClick={async () => {
+                      setSyncingNow(true);
                       const res = await onSyncNow();
+                      setSyncingNow(false);
                       showNotice(res.message, res.success ? 'success' : 'error');
                     }}
-                    className="px-2.5 py-1 bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-400/40 rounded-lg text-[11px] font-bold"
+                    className="px-2.5 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-60 text-emerald-200 border border-emerald-400/40 rounded-lg text-[11px] font-bold flex items-center gap-1"
                   >
-                    এখনই সিঙ্ক করুন
+                    <RefreshCw className={`w-3 h-3 ${syncingNow ? 'animate-spin' : ''}`} />
+                    <span>{syncingNow ? 'সিঙ্ক হচ্ছে...' : 'এখনই সিঙ্ক করুন'}</span>
+                  </button>
+                )}
+
+                {onMigrateLegacyToCloud && isFirebaseAdmin && (
+                  <button
+                    type="button"
+                    disabled={migratingLegacy || syncingNow}
+                    onClick={async () => {
+                      setMigratingLegacy(true);
+                      const res = await onMigrateLegacyToCloud();
+                      setMigratingLegacy(false);
+                      showNotice(res.message, res.success ? 'success' : 'error');
+                    }}
+                    className="px-2.5 py-1.5 bg-sky-500/20 hover:bg-sky-500/30 disabled:opacity-60 text-sky-200 border border-sky-400/40 rounded-lg text-[11px] font-bold flex items-center gap-1"
+                  >
+                    <DatabaseBackup className={`w-3 h-3 ${migratingLegacy ? 'animate-pulse' : ''}`} />
+                    <span>
+                      {migratingLegacy
+                        ? 'যাচাই ও সিঙ্ক হচ্ছে...'
+                        : 'পুরোনো ডেটা যাচাই ও Firestore-এ সিঙ্ক করুন'}
+                    </span>
                   </button>
                 )}
               </div>
-
-              {!isFirebaseAdmin ? (
-                <div className="p-3 bg-slate-800/80 border border-slate-600 rounded-lg text-xs text-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <span>অনলাইন ক্লাউড স্ন্যাপশট সেভ ও রিস্টোর করতে Google এডমিন অ্যাকাউন্ট কানেক্ট করুন।</span>
-                  {onOpenAdminPin && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenAdminPin();
-                      }}
-                      className="px-3 py-1.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded-lg font-bold text-[11px] shrink-0"
-                    >
-                      Google এডমিন লগইন
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="text"
-                      value={cloudLabel}
-                      onChange={(e) => setCloudLabel(e.target.value)}
-                      placeholder="ব্যাকআপের নাম (যেমন: নভেম্বর ২০২৬ মাসিক ব্যাকআপ)"
-                      className="flex-1 px-3 py-2 text-xs bg-slate-800 border border-slate-600 rounded-lg text-white placeholder-slate-400 outline-none focus:border-cyan-400"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleSaveCloudBackup}
-                      disabled={savingCloudBackup}
-                      className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
-                    >
-                      <Cloud className="w-3.5 h-3.5" />
-                      <span>{savingCloudBackup ? 'সংরক্ষণ হচ্ছে...' : 'নতুন ক্লাউড ব্যাকআপ'}</span>
-                    </button>
-                  </div>
-
-                  {pendingCloudRestore && (
-                    <div className="p-3 bg-amber-950/80 border border-amber-500/50 rounded-lg text-xs space-y-2">
-                      <div className="font-bold text-amber-200">
-                        "{pendingCloudRestore.label}" থেকে সম্পূর্ণ ডাটাবেজ রিস্টোর করবেন?
-                      </div>
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onRestoreDatabase(pendingCloudRestore.snapshot);
-                            setPendingCloudRestore(null);
-                            showNotice('ক্লাউড স্ন্যাপশট থেকে ডেটা সফলভাবে রিস্টোর হয়েছে!', 'success');
-                          }}
-                          className="px-3 py-1 bg-amber-500 text-slate-950 rounded font-bold"
-                        >
-                          হ্যাঁ, রিস্টোর করুন
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPendingCloudRestore(null)}
-                          className="px-3 py-1 bg-slate-700 text-slate-200 rounded font-semibold"
-                        >
-                          বাতিল
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                    {loadingCloudBackups ? (
-                      <div className="text-[11px] text-slate-400 py-2">ক্লাউড ব্যাকআপ লোড হচ্ছে...</div>
-                    ) : cloudBackups.length === 0 ? (
-                      <div className="text-[11px] text-slate-400 py-1">
-                        এখনও কোনো ক্লাউড ব্যাকআপ সেভ করা হয়নি।
-                      </div>
-                    ) : (
-                      cloudBackups.map((b) => (
-                        <div
-                          key={b.id}
-                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-800/90 border border-slate-700 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-bold text-slate-100 truncate">{b.label}</div>
-                            <div className="text-[10px] text-slate-400">
-                              {new Date(b.createdAt).toLocaleString('bn-BD')} · {b.roomsCount} রুম · {b.billsCount} বিল
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => setPendingCloudRestore(b)}
-                              className="px-2.5 py-1 bg-cyan-600 hover:bg-cyan-500 text-white rounded text-[11px] font-bold"
-                            >
-                              রিস্টোর
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteCloudBackup(b.id)}
-                              className="p-1.5 text-rose-400 hover:text-rose-300 hover:bg-rose-950/60 rounded"
-                              title="মুছুন"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </>
-              )}
             </div>
           )}
 

@@ -11,56 +11,15 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        manifestFilename: 'manifest.json',
+        manifest: false,
         includeAssets: [
+          'manifest.json',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
           'assets/aistudio/Gemini_Generated_Image_dh5p3odh5p3odh5p_10534da2.jpeg',
         ],
-        manifest: {
-          id: '/',
-          name: 'আলম খান',
-          short_name: 'আলম খান',
-          description: 'আলম খান · কর্তৃপক্ষ: হৃদয় · ২য়–৭ম তলার ৩৫টি রুমের ভাড়া ও ডাইনিং সাব-মিটার বিদ্যুৎ হিসাব',
-          lang: 'bn',
-          dir: 'ltr',
-          theme_color: '#064e3b',
-          background_color: '#ffffff',
-          display: 'standalone',
-          orientation: 'portrait-primary',
-          start_url: '/',
-          scope: '/',
-          prefer_related_applications: false,
-          categories: ['utilities', 'finance', 'productivity'],
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-            {
-              src: '/assets/aistudio/Gemini_Generated_Image_dh5p3odh5p3odh5p_10534da2.jpeg',
-              sizes: '1024x1024',
-              type: 'image/jpeg',
-              purpose: 'any',
-            },
-          ],
-        },
         workbox: {
           cleanupOutdatedCaches: true,
           skipWaiting: true,
@@ -72,8 +31,7 @@ export default defineConfig(() => {
             /^\/manifest\.(json|webmanifest)$/,
             /^\/\.well-known\//,
           ],
-          globPatterns: ['**/*.{css,html,ico,png,svg}'],
-          globIgnores: ['**/charts-*.js', '**/pdf-export-*.js', '**/html2canvas*.js', '**/purify*.js', '**/index.es-*.js'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
           runtimeCaching: [
             // Strictly NEVER cache API, Firebase Auth, /__/auth, or Cloud Firestore requests in Service Worker
             {
@@ -139,8 +97,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
     ],

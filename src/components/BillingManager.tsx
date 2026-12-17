@@ -15,6 +15,7 @@ import {
   ROOM_UNIT_GROUPS,
   RoomUnitGroup,
   getRoomUnitGroup,
+  JOINT_GROUPS,
 } from '../constants';
 import {
   Receipt,
@@ -29,6 +30,7 @@ import {
   Home,
   Zap,
   CheckCircle2,
+  FileSpreadsheet,
 } from 'lucide-react';
 
 interface BillingManagerProps {
@@ -42,6 +44,7 @@ interface BillingManagerProps {
   onSaveBillsBatch?: (bills: BillRecord[]) => void;
   onDeleteBill: (billId: string) => void;
   onViewReceipt: (bill: BillRecord) => void;
+  onOpenMonthlyUtilitySheet?: () => void;
   isOwner?: boolean;
   onOpenAdminPin?: () => void;
   authSession?: AuthSession;
@@ -80,6 +83,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
   onSaveBillsBatch,
   onDeleteBill,
   onViewReceipt,
+  onOpenMonthlyUtilitySheet,
   isOwner = true,
   onOpenAdminPin,
   authSession,
@@ -429,6 +433,23 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
 
   // WhatsApp quick text copy
   const handleCopyMemo = (b: BillRecord) => {
+    const matchingShared = (shared || []).filter(
+      (s) => s.month === b.month && Array.isArray(s.rooms) && s.rooms.includes(b.roomNo)
+    );
+    const fallbackGroup = JOINT_GROUPS.find((g) => g.rooms.includes(b.roomNo));
+    const diningDetails =
+      matchingShared.length > 0
+        ? matchingShared
+            .map((rec) => {
+              const roomsList = rec.rooms.map((r) => formatNum(r, useBn)).join(', ');
+              const roomCount = Math.max(1, rec.rooms.length);
+              return `   [${rec.groupName} | রুম: ${roomsList}]\n   [পূর্ব: ${formatNum(rec.prev, useBn)} | বর্তমান: ${formatNum(rec.now, useBn)} | ${formatNum(rec.units, useBn)} u × ${formatCurrency(rec.rate, useBn)} = ${formatCurrency(rec.amount, useBn)} ÷ ${formatNum(roomCount, useBn)} রুম = ${formatCurrency(rec.perRoomShare, useBn)}/রুম]`;
+            })
+            .join('\n')
+        : fallbackGroup
+        ? `   [${fallbackGroup.label} | রুম: ${fallbackGroup.rooms.map((r) => formatNum(r, useBn)).join(', ')} (${formatNum(fallbackGroup.rooms.length, useBn)} রুমে সমান ভাগ)]`
+        : '';
+
     const text = `*বাড়ি ভাড়া ও বিদ্যুৎ বিলের রশিদ*
 ${settings.buildingName}
 ------------------------------------
@@ -437,13 +458,12 @@ ${settings.buildingName}
 মাস: ${formatMonthName(b.month, useBn)}
 
 ১. ঘর ভাড়া: ${formatCurrency(b.rent, useBn)}
-২. নিজস্ব বিদ্যুৎ (${b.units} ইউনিট): ${formatCurrency(b.electricityCost, useBn)}
-৩. ডাইনিং মিটার ভাগ: ${formatCurrency(b.sharedElectricity, useBn)}
-${b.other > 0 ? `৪. অন্যান্য: ${formatCurrency(b.other, useBn)}\n` : ''}
+২. নিজস্ব বিদ্যুৎ (${formatNum(b.units, useBn)} ইউনিট): ${formatCurrency(b.electricityCost, useBn)}
+   [আগের রিডিং: ${formatNum(b.prev, useBn)} | বর্তমান: ${formatNum(b.now, useBn)}]
+৩. ডাইনিং মিটার ভাগ: ${formatCurrency(b.sharedElectricity, useBn)}${diningDetails ? `\n${diningDetails}` : ''}
+${b.other > 0 ? `৪. অন্যান্য (${b.note || 'সার্ভিস চার্জ'}): ${formatCurrency(b.other, useBn)}\n` : b.note ? `নোটিশ: ${b.note}\n` : ''}
 ------------------------------------
 *সর্বমোট বিল: ${formatCurrency(b.total, useBn)}*
-*পরিশোধিত জমা: ${formatCurrency(b.paid, useBn)}*
-*বর্তমান বকেয়া: ${formatCurrency(b.due, useBn)}*
 ------------------------------------
 ধন্যবাদ,
 ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.includes('পরিচালক') ? settings.landlordTitle : 'কর্তৃপক্ষ'})`;
@@ -685,11 +705,11 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  অন্যান্য চার্জের বিবরণ
+                  অন্যান্য চার্জের বিবরণ / নোটিশ
                 </label>
                 <input
                   type="text"
-                  placeholder="যেমন: পানির বিল / ময়লা বিল"
+                  placeholder="যেমন: পানির বিল / ভাড়াটিয়ার জন্য নোটিশ"
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
@@ -1001,10 +1021,10 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                       />
                     </div>
                     <div>
-                      <label className="block font-semibold text-slate-700 mb-1">বিবরণ:</label>
+                      <label className="block font-semibold text-slate-700 mb-1">বিবরণ / নোটিশ:</label>
                       <input
                         type="text"
-                        placeholder="পানি/ময়লা..."
+                        placeholder="পানি/ময়লা বা নোটিশ..."
                         value={p.draft.note}
                         onChange={(e) => updateUnitDraft(p.roomNo, { note: e.target.value })}
                         className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
@@ -1091,6 +1111,17 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {isOwner && onOpenMonthlyUtilitySheet && (
+              <button
+                type="button"
+                onClick={onOpenMonthlyUtilitySheet}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-teal-700 hover:bg-teal-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+                title="৩৫টি রুমের বিদ্যুৎ ও অন্যান্য চার্জের মাসিক বিল শিট PDF (বাড়ি ভাড়া ব্যতীত)"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>৩৫ রুম বিল শিট PDF</span>
+              </button>
+            )}
             {/* Unit Filter Dropdown */}
             <select
               value={filterUnitId}

@@ -266,3 +266,51 @@ export async function saveOrShareGalleryImage(item: GalleryImageItem, title: str
   triggerBlobDownload(item.blob, item.filename);
   return 'downloaded';
 }
+
+/**
+ * Export a crisp A4 portrait summary sheet (e.g., 35-room monthly utility bill sheet)
+ * Forces desktop A4 width (794px) even on narrow mobile screens so layout stays clean.
+ */
+export async function downloadA4SheetPdf(element: HTMLElement, filename: string): Promise<void> {
+  const canvas = await html2canvas(element, {
+    scale: 2.5,
+    useCORS: true,
+    backgroundColor: '#ffffff',
+    logging: false,
+    windowWidth: 1024,
+    ignoreElements: (node) => node.classList.contains('no-print'),
+    onclone: (_clonedDoc, clonedEl) => {
+      clonedEl.style.width = '794px';
+      clonedEl.style.minWidth = '794px';
+      clonedEl.style.maxWidth = '794px';
+      clonedEl.style.padding = '20px 24px';
+      clonedEl.style.backgroundColor = '#ffffff';
+      clonedEl.style.border = 'none';
+      clonedEl.style.borderRadius = '0px';
+      clonedEl.style.boxShadow = 'none';
+    },
+  });
+
+  const imgData = canvas.toDataURL('image/png', 1.0);
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4', // 210mm x 297mm
+    compress: true,
+  });
+
+  const pageWidth = doc.internal.pageSize.getWidth(); // 210mm
+  const pageHeight = doc.internal.pageSize.getHeight(); // 297mm
+  const margin = 5;
+  const maxW = pageWidth - margin * 2;
+  const maxH = pageHeight - margin * 2;
+
+  const ratio = Math.min(maxW / canvas.width, maxH / canvas.height);
+  const renderW = canvas.width * ratio;
+  const renderH = canvas.height * ratio;
+  const offsetX = (pageWidth - renderW) / 2;
+  const offsetY = margin;
+
+  doc.addImage(imgData, 'PNG', offsetX, offsetY, renderW, renderH, undefined, 'FAST');
+  triggerPdfSave(doc, filename);
+}

@@ -1,33 +1,60 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
-import { AppDatabase, AuthSession, ComplaintRecord, PaymentRecord, Room, TenantLoginApproval } from '../types';
-import { STORAGE_KEY, ROOM_FLOOR_MAP, toEnDigits, getFreshEmptyDatabase } from '../constants';
+import { doc, onSnapshot } from 'firebase/firestore';
 import {
   auth,
+  db,
   googleProvider,
   ADMIN_GOOGLE_EMAIL,
   testFirestoreConnection,
+  mapFirebaseAuthErrorBn,
 } from '../firebase';
 import {
-  verifyAdminAccount,
-  fetchTenantUserProfile,
-  registerOrRequestTenantAccess,
-  fetchAllFirestoreDatabaseForAdmin,
-  syncFullDatabaseToFirestore,
-  updateTenantApprovalInFirestore,
-  saveComplaintToFirestore,
-  savePaymentToFirestore,
+  AdminPinConfigDoc,
+  LegacyMigrationResult,
+  TenantUserProfile,
+  checkAndMigrateLegacyToFirestore,
+  clearAllFirestoreTransactionalDocs,
   deleteBillFromFirestore,
   deleteSharedMeterFromFirestore,
-  clearAllFirestoreTransactionalDocs,
+  fetchAdminPinConfigFromFirestore,
+  fetchTenantUserProfile,
+  registerOrRequestTenantAccess,
+  saveAdminPinConfigToFirestore,
+  saveBillToFirestore,
+  saveBillsBatchToFirestore,
+  saveBuildingSettingsToFirestore,
+  saveComplaintToFirestore,
+  savePaymentToFirestore,
+  saveRoomToFirestore,
+  saveRoomsBatchToFirestore,
+  saveSharedMeterToFirestore,
   subscribeAdminFirestoreRealtime,
   subscribeTenantFirestoreRealtime,
-  TenantUserProfile,
+  syncFullDatabaseToFirestore,
+  updateTenantApprovalInFirestore,
+  verifyAdminAccount,
+  verifyPinAgainstConfig,
 } from '../services/firestoreService';
+import {
+  AppDatabase,
+  AuthSession,
+  BillRecord,
+  BuildingSettings,
+  ComplaintRecord,
+  JointMeterRecord,
+  PaymentRecord,
+  Room,
+  TenantLoginApproval,
+} from '../types';
+import { STORAGE_KEY, ROOM_FLOOR_MAP, toEnDigits } from '../constants';
 
-const ADMIN_PIN_STORAGE_KEY = 'alam_khan_admin_pin';
-const VERIFIED_ADMIN_PIN_KEY = 'alam_khan_verified_admin_pin';
-const FIREBASE_ADMIN_HINT_KEY = 'alam_khan_firebase_admin_hint';
+const ADMIN_TOKEN_STORAGE_KEY = 'alam_khan_admin_token';
+const ADMIN_PIN_CONFIG_STORAGE_KEY = 'alam_khan_admin_pin_config';
+const LEGACY_ADMIN_PIN_KEY = 'alam_khan_admin_pin';
+const LEGACY_VERIFIED_PIN_KEY = 'alam_khan_verified_admin_pin';
+const LEGACY_PIN_HASH_KEY = 'alam_khan_admin_pin_hash';
+const LEGACY_FIREBASE_HINT_KEY = 'alam_khan_firebase_admin_hint';
 const TENANT_TOKEN_STORAGE_KEY = 'alam_khan_tenant_token';
 const AUTH_SESSION_STORAGE_KEY = 'alam_khan_auth_session';
 const APPROVALS_STORAGE_KEY = 'alam_khan_login_approvals';
@@ -68,15 +95,6 @@ async function fetchWithTimeout(
   }
 }
 
-function clearSensitiveLocalCache() {
-  try {
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem('alam_khan_permanent_db');
-    localStorage.removeItem('alam_khan_permanent_rooms');
-    localStorage.removeItem(APPROVALS_STORAGE_KEY);
-  } catch {}
-}
-
 function normalizeDigits(str?: string): string {
   return toEnDigits(str || '').replace(/[^0-9]/g, '');
 }
@@ -91,6 +109,23 @@ function readCachedDb(): AppDatabase | null {
     }
   } catch {}
   return null;
+}
+
+function readLocalPinConfig(): AdminPinConfigDoc | null {
+  try {
+    const raw = localStorage.getItem(ADMIN_PIN_CONFIG_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as AdminPinConfigDoc;
+      if (parsed?.pinSalt && parsed?.pinHash) return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function writeLocalPinConfig(config: AdminPinConfigDoc) {
+  try {
+    localStorage.setItem(ADMIN_PIN_CONFIG_STORAGE_KEY, JSON.stringify(config));
+  } catch {}
 }
 
 function readCachedApprovals(passed?: TenantLoginApproval[]): TenantLoginApproval[] {
@@ -134,6 +169,16 @@ function writePendingSyncCount(count: number) {
   } catch {}
 }
 
+function clearAuthOnlyKeys() {
+  try {
+    localStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+    localStorage.removeItem(TENANT_TOKEN_STORAGE_KEY);
+    localStorage.removeItem(LEGACY_ADMIN_PIN_KEY);
+    localStorage.removeItem(LEGACY_VERIFIED_PIN_KEY);
+    localStorage.removeItem(LEGACY_FIREBASE_HINT_KEY);
+  } catch {}
+}
+
 export interface TenantLoginResult {
   success: boolean;
   error?: string;
@@ -141,46 +186,54 @@ export interface TenantLoginResult {
   pendingApproval?: boolean;
   rejected?: boolean;
   offline?: boolean;
+  needsGoogleSignIn?: boolean;
   updatedApprovals?: TenantLoginApproval[];
 }
 
-export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void) {
-  // Stored PIN (only populated when explicitly logged in as director via PIN)
-  const [adminPin, setAdminPin] = useState<string>(() => {
+export interface AdminLoginResult {
+  success: boolean;
+  error?: string;
+  offline?: boolean;
+  needsPinSetup?: boolean;
+  needsGoogleConnect?: boolean;
+}
+
+export function useCloudSync(
+  onRealtimeUpdate?: (remoteDb: AppDatabase) => void,
+  onPartialFirestoreUpdate?: (partial: Partial<AppDatabase>) => void,
+  onMigrationComplete?: (result: LegacyMigrationResult) => void
+) {
+  const [adminPin, setAdminPin] = useState<string>('');
+  const [adminToken, setAdminToken] = useState<string>(() => {
     try {
-      return localStorage.getItem(ADMIN_PIN_STORAGE_KEY) || '';
+      return localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '';
     } catch {
       return '';
     }
   });
 
-  // Auth Session State (strictly defaults to guest unless explicitly logged in)
+  // Firebase Auth & Firestore connectivity state
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState<boolean>(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [isFirebaseAdmin, setIsFirebaseAdmin] = useState<boolean>(false);
+  const [firebaseConnected, setFirebaseConnected] = useState<boolean>(false);
+  const [cloudPinConfig, setCloudPinConfig] = useState<AdminPinConfigDoc | null | undefined>(() =>
+    readLocalPinConfig() ?? undefined
+  );
+  const [tenantCloudProfile, setTenantCloudProfile] = useState<TenantUserProfile | null>(null);
+
   const [authSession, setAuthSession] = useState<AuthSession>(() => {
     try {
       const storedSession = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
-      const hasPinLogin = Boolean(
-        localStorage.getItem(ADMIN_PIN_STORAGE_KEY) && localStorage.getItem(VERIFIED_ADMIN_PIN_KEY)
-      );
-      const hasFirebaseHint = localStorage.getItem(FIREBASE_ADMIN_HINT_KEY) === '1';
-
       if (storedSession) {
         const parsed = JSON.parse(storedSession) as AuthSession;
         if (parsed && parsed.isLoggedIn) {
-          if (parsed.role === 'admin' && !hasPinLogin && !hasFirebaseHint) {
-            // Do not auto-elevate unverified visitor to admin
-            localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
-          } else {
-            return parsed;
-          }
+          const cleanTitle =
+            parsed.title && !String(parsed.title).includes('পরিচালক')
+              ? String(parsed.title).replace(/\s*\(Firebase Auth\)/gi, '').trim() || 'কর্তৃপক্ষ'
+              : 'কর্তৃপক্ষ';
+          return parsed.role === 'admin' ? { ...parsed, title: cleanTitle } : parsed;
         }
-      }
-      if (hasPinLogin) {
-        return {
-          isLoggedIn: true,
-          role: 'admin',
-          name: 'হৃদয়',
-          title: 'কর্তৃপক্ষ',
-        };
       }
     } catch (e) {
       console.error('Failed to parse auth session:', e);
@@ -197,25 +250,92 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
   const [isOnline, setIsOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
-
-  // Firebase Auth & Firestore States
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [firebaseAuthReady, setFirebaseAuthReady] = useState<boolean>(false);
-  const [isFirebaseAdmin, setIsFirebaseAdmin] = useState<boolean>(false);
-  const [firebaseTenantProfile, setFirebaseTenantProfile] = useState<TenantUserProfile | null>(null);
-  const [firebaseConnected, setFirebaseConnected] = useState<boolean>(false);
-  const [firebaseQuotaError, setFirebaseQuotaError] = useState<string | null>(null);
   const [pendingSyncCount, setPendingSyncCount] = useState<number>(() => readPendingSyncCount());
 
   const isSavingRef = useRef(false);
   const expressAvailableRef = useRef<boolean | null>(isKnownStaticHost() ? false : null);
   const inFlightFetchRef = useRef<Promise<AppDatabase | null> | null>(null);
-  const lastFetchAtRef = useRef<number>(0);
   const fetchLatestRef = useRef<(() => Promise<AppDatabase | null>) | null>(null);
   const realtimeCallbackRef = useRef(onRealtimeUpdate);
+  const partialFirestoreRef = useRef(onPartialFirestoreUpdate);
+  const migrationCallbackRef = useRef(onMigrationComplete);
+  const migrationRanForUidRef = useRef<string | null>(null);
+
   useEffect(() => {
     realtimeCallbackRef.current = onRealtimeUpdate;
   }, [onRealtimeUpdate]);
+
+  useEffect(() => {
+    partialFirestoreRef.current = onPartialFirestoreUpdate;
+  }, [onPartialFirestoreUpdate]);
+
+  useEffect(() => {
+    migrationCallbackRef.current = onMigrationComplete;
+  }, [onMigrationComplete]);
+
+  // Remove insecure legacy plaintext PIN keys from localStorage on boot
+  useEffect(() => {
+    try {
+      localStorage.removeItem(LEGACY_ADMIN_PIN_KEY);
+      localStorage.removeItem(LEGACY_VERIFIED_PIN_KEY);
+      localStorage.removeItem(LEGACY_PIN_HASH_KEY);
+      localStorage.removeItem(LEGACY_FIREBASE_HINT_KEY);
+    } catch {}
+  }, []);
+
+  // Startup Firestore connectivity probe
+  useEffect(() => {
+    let active = true;
+    testFirestoreConnection().then((res) => {
+      if (!active) return;
+      setFirebaseConnected(res.connected);
+      if (res.quotaExceeded) {
+        setSyncError('Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Subscribe to Firebase Auth state
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (!user) {
+        setIsFirebaseAdmin(false);
+        setTenantCloudProfile(null);
+        setCloudPinConfig(readLocalPinConfig() ?? null);
+        setFirebaseAuthReady(true);
+        return;
+      }
+
+      try {
+        const adminOk = await verifyAdminAccount(user);
+        setIsFirebaseAdmin(adminOk);
+        if (adminOk) {
+          try {
+            const cfg = await fetchAdminPinConfigFromFirestore();
+            setCloudPinConfig(cfg);
+            if (cfg) writeLocalPinConfig(cfg);
+          } catch {
+            setCloudPinConfig(readLocalPinConfig() ?? null);
+          }
+        } else {
+          const profile = await fetchTenantUserProfile(user.uid).catch(() => null);
+          setTenantCloudProfile(profile);
+        }
+      } catch {
+        setIsFirebaseAdmin(
+          (user.email || '').trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase() &&
+            Boolean(user.emailVerified || user.providerData?.some((p) => p.providerId === 'google.com'))
+        );
+      } finally {
+        setFirebaseAuthReady(true);
+      }
+    });
+    return () => unsub();
+  }, []);
 
   const updatePendingCount = useCallback((next: number | ((prev: number) => number)) => {
     setPendingSyncCount((prev) => {
@@ -226,7 +346,6 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
     });
   }, []);
 
-  // Helper to persist auth session
   const saveSession = useCallback((session: AuthSession) => {
     setAuthSession(session);
     try {
@@ -234,173 +353,223 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
     } catch {}
   }, []);
 
-  // Sync isOwner with authSession OR Firebase Admin
   useEffect(() => {
-    setIsOwner((authSession.isLoggedIn && authSession.role === 'admin') || isFirebaseAdmin);
-  }, [authSession, isFirebaseAdmin]);
+    setIsOwner(authSession.isLoggedIn && authSession.role === 'admin');
+  }, [authSession]);
 
-  // 0. Boot Connection Test to Firebase Firestore
+  // Browser online/offline listener
   useEffect(() => {
-    let active = true;
-    testFirestoreConnection().then((res) => {
-      if (!active) return;
-      setFirebaseConnected(res.connected);
-      if (res.quotaExceeded && res.error) {
-        setFirebaseQuotaError(res.error);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // 1. Firebase Auth State Listener (resolves Admin & Tenant Firestore roles + attaches scoped onSnapshot listeners)
-  useEffect(() => {
-    let unsubFirestore: (() => void) | null = null;
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      setFirebaseAuthReady(true);
-
-      if (unsubFirestore) {
-        unsubFirestore();
-        unsubFirestore = null;
-      }
-
-      if (!user) {
-        setIsFirebaseAdmin(false);
-        setFirebaseTenantProfile(null);
-        return;
-      }
-
-      try {
-        const isAdminVerified = await verifyAdminAccount(user);
-        setIsFirebaseAdmin(isAdminVerified);
-
-        if (isAdminVerified) {
-          setFirebaseConnected(true);
-          try {
-            localStorage.setItem(FIREBASE_ADMIN_HINT_KEY, '1');
-          } catch {}
-          saveSession({
-            isLoggedIn: true,
-            role: 'admin',
-            name: user.displayName || 'হৃদয়',
-            title: 'কর্তৃপক্ষ (Firebase Auth)',
-          });
-
-          // Attach Admin real-time listeners immediately (serves IndexedDB cache instantly in <50ms + live deltas)
-          let emptyCheckHandled = false;
-          unsubFirestore = subscribeAdminFirestoreRealtime((partial) => {
-            const base = readCachedDb() || getFreshEmptyDatabase();
-            const nextDb: AppDatabase = {
-              ...base,
-              ...partial,
-              lastUpdated: new Date().toISOString(),
-            };
-            setFirebaseConnected(true);
-            setLastUpdated(nextDb.lastUpdated || null);
-            realtimeCallbackRef.current?.(nextDb);
-
-            if (!emptyCheckHandled && partial.rooms) {
-              emptyCheckHandled = true;
-              const remoteHasNames = partial.rooms.some((r) => r.name && r.name.trim());
-              const localCached = readCachedDb();
-              if (!remoteHasNames && localCached && localCached.rooms?.some((r) => r.name && r.name.trim())) {
-                syncFullDatabaseToFirestore(localCached)
-                  .then(() => updatePendingCount(0))
-                  .catch(() => {});
-              } else if (readPendingSyncCount() > 0 && localCached) {
-                syncFullDatabaseToFirestore(localCached)
-                  .then(() => updatePendingCount(0))
-                  .catch(() => {});
-              }
-            }
-          });
-        } else {
-          // Check Tenant Profile in Firestore
-          const profile = await fetchTenantUserProfile(user.uid);
-          setFirebaseTenantProfile(profile);
-          if (profile && profile.approved) {
-            setFirebaseConnected(true);
-            saveSession({
-              isLoggedIn: true,
-              role: 'tenant',
-              name: profile.displayName || user.displayName || `ভাড়াটিয়া (রুম ${profile.roomNo})`,
-              roomNo: profile.roomNo,
-              roomId: `room-${profile.roomNo}`,
-              floor: ROOM_FLOOR_MAP[profile.roomNo] || 2,
-              phone: profile.phone,
-            });
-            unsubFirestore = subscribeTenantFirestoreRealtime(
-              user.uid,
-              profile.roomNo,
-              (partial) => {
-                const base = readCachedDb() || getFreshEmptyDatabase();
-                const nextDb: AppDatabase = {
-                  ...base,
-                  ...partial,
-                  lastUpdated: new Date().toISOString(),
-                };
-                realtimeCallbackRef.current?.(nextDb);
-              }
-            );
-          }
-        }
-      } catch (err: any) {
-        const msg = err?.message || String(err);
-        if (msg.includes('Quota exceeded')) {
-          setFirebaseQuotaError(msg);
-        } else {
-          setSyncError(msg);
-        }
-      }
-    });
-
-    return () => {
-      unsubAuth();
-      if (unsubFirestore) unsubFirestore();
-    };
-  }, [saveSession, updatePendingCount]);
-
-  // Browser online/offline listener + Auto-sync pending offline queue when online returns
-  useEffect(() => {
-    const onOnline = async () => {
-      setIsOnline(true);
-      const res = await testFirestoreConnection();
-      setFirebaseConnected(res.connected);
-      const pending = readPendingSyncCount();
-      if (pending > 0 && auth.currentUser) {
-        const cached = readCachedDb();
-        if (cached) {
-          setIsSyncing(true);
-          try {
-            const adminOk = await verifyAdminAccount(auth.currentUser);
-            if (adminOk) {
-              await syncFullDatabaseToFirestore(cached);
-              updatePendingCount(0);
-              setLastUpdated(new Date().toISOString());
-            }
-          } catch (e: any) {
-            setSyncError(e?.message || 'অটো-সিঙ্ক ব্যর্থ');
-          } finally {
-            setIsSyncing(false);
-          }
-        }
-      }
-    };
-    const onOffline = () => {
-      setIsOnline(false);
-      setFirebaseConnected(false);
-    };
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [updatePendingCount]);
+  }, []);
 
-  // Real-time Server-Sent Events (SSE) subscription ONLY when Express backend is confirmed
+  const buildAdminHeaders = useCallback(
+    (includeJsonContentType = true): Record<string, string> => {
+      const headers: Record<string, string> = {};
+      if (includeJsonContentType) headers['Content-Type'] = 'application/json';
+      const token =
+        adminToken ||
+        (() => {
+          try {
+            return localStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '';
+          } catch {
+            return '';
+          }
+        })();
+      if (token) headers['x-admin-token'] = token;
+      if (adminPin) headers['x-admin-pin'] = adminPin;
+      return headers;
+    },
+    [adminPin, adminToken]
+  );
+
+  // Safe initial migration & merge when Admin connects Firestore + unlocks PIN
+  const runLegacyMigrationToFirestore = useCallback(
+    async (explicitLocalDb?: AppDatabase | null): Promise<LegacyMigrationResult | null> => {
+      if (!auth.currentUser || !isFirebaseAdmin) return null;
+      setIsSyncing(true);
+      try {
+        let expressDb: AppDatabase | null = null;
+        if (expressAvailableRef.current !== false) {
+          try {
+            const res = await fetchWithTimeout(
+              '/api/database',
+              { headers: buildAdminHeaders(false) },
+              3500
+            );
+            if (isJsonResponse(res) && res.ok) {
+              expressAvailableRef.current = true;
+              const json = await res.json();
+              if (json?.isOwner && json?.database?.rooms) {
+                expressDb = json.database as AppDatabase;
+              }
+            } else {
+              expressAvailableRef.current = false;
+            }
+          } catch {
+            // Static host — no Express server
+          }
+        }
+
+        const localDb = explicitLocalDb || readCachedDb();
+        // Prefer Express DB if it has more data, else localDb; run migration sequentially if both exist
+        let result = await checkAndMigrateLegacyToFirestore(localDb);
+        if (expressDb) {
+          result = await checkAndMigrateLegacyToFirestore(expressDb);
+        }
+        setFirebaseConnected(true);
+        setSyncError(null);
+        setLastUpdated(result.cloudDb.lastUpdated || new Date().toISOString());
+        partialFirestoreRef.current?.(result.cloudDb);
+        if (result.migrated) {
+          migrationCallbackRef.current?.(result);
+        }
+        return result;
+      } catch (err: any) {
+        const msg = err?.message || '';
+        if (msg.includes('Quota exceeded')) {
+          setSyncError('Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।');
+        }
+        return null;
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [buildAdminHeaders, isFirebaseAdmin]
+  );
+
+  // Real-time Firestore listener for Admin (all 35 rooms, bills, dining meters, payments, complaints, approvals, PIN lock)
+  useEffect(() => {
+    if (
+      !firebaseAuthReady ||
+      !firebaseUser ||
+      !isFirebaseAdmin ||
+      !authSession.isLoggedIn ||
+      authSession.role !== 'admin'
+    ) {
+      return;
+    }
+
+    if (migrationRanForUidRef.current !== firebaseUser.uid) {
+      migrationRanForUidRef.current = firebaseUser.uid;
+      runLegacyMigrationToFirestore();
+    }
+
+    const unsub = subscribeAdminFirestoreRealtime(
+      (partial) => {
+        setFirebaseConnected(true);
+        setSyncError(null);
+        setLastUpdated(new Date().toISOString());
+        partialFirestoreRef.current?.(partial);
+      },
+      (pinCfg) => {
+        setCloudPinConfig(pinCfg);
+        if (pinCfg) writeLocalPinConfig(pinCfg);
+      },
+      (errInfo) => {
+        const msg = errInfo?.error || '';
+        if (msg.includes('Quota exceeded')) {
+          setSyncError('Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।');
+        } else if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
+          setSyncError('Firestore অনুমতি পাওয়া যায়নি। Google লগইন ও Security Rules পরীক্ষা করুন।');
+        }
+      }
+    );
+
+    return () => unsub();
+  }, [
+    firebaseAuthReady,
+    firebaseUser,
+    isFirebaseAdmin,
+    authSession.isLoggedIn,
+    authSession.role,
+    runLegacyMigrationToFirestore,
+  ]);
+
+  // Real-time Firestore listener for Approved Tenant (+ live approval watcher while pending!)
+  useEffect(() => {
+    if (!firebaseAuthReady || !firebaseUser || isFirebaseAdmin) return;
+
+    const profileUnsub = onSnapshot(
+      doc(db, 'tenantUsers', firebaseUser.uid),
+      (snap) => {
+        if (!snap.exists()) return;
+        const prof = snap.data() as TenantUserProfile;
+        setTenantCloudProfile(prof);
+        if (
+          prof.approved &&
+          prof.status === 'approved' &&
+          (!authSession.isLoggedIn || authSession.role !== 'tenant' || authSession.roomNo !== prof.roomNo)
+        ) {
+          saveSession({
+            isLoggedIn: true,
+            role: 'tenant',
+            name: prof.displayName || `ভাড়াটিয়া (রুম ${prof.roomNo})`,
+            roomNo: prof.roomNo,
+            roomId: `room-${prof.roomNo}`,
+            floor: ROOM_FLOOR_MAP[prof.roomNo] || 2,
+            phone: prof.phone || '',
+          });
+        }
+      },
+      () => {}
+    );
+
+    return () => profileUnsub();
+  }, [firebaseAuthReady, firebaseUser, isFirebaseAdmin, authSession.isLoggedIn, authSession.role, authSession.roomNo, saveSession]);
+
+  useEffect(() => {
+    if (
+      !firebaseAuthReady ||
+      !firebaseUser ||
+      isFirebaseAdmin ||
+      !authSession.isLoggedIn ||
+      authSession.role !== 'tenant' ||
+      !authSession.roomNo ||
+      !tenantCloudProfile?.approved ||
+      tenantCloudProfile?.status !== 'approved' ||
+      tenantCloudProfile?.roomNo !== authSession.roomNo
+    ) {
+      return;
+    }
+
+    const unsub = subscribeTenantFirestoreRealtime(
+      firebaseUser.uid,
+      authSession.roomNo,
+      (partial) => {
+        setFirebaseConnected(true);
+        setSyncError(null);
+        setLastUpdated(new Date().toISOString());
+        partialFirestoreRef.current?.(partial);
+      },
+      (errInfo) => {
+        const msg = errInfo?.error || '';
+        if (msg.includes('Quota exceeded')) {
+          setSyncError('Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।');
+        }
+      }
+    );
+
+    return () => unsub();
+  }, [
+    firebaseAuthReady,
+    firebaseUser,
+    isFirebaseAdmin,
+    authSession.isLoggedIn,
+    authSession.role,
+    authSession.roomNo,
+    tenantCloudProfile?.approved,
+    tenantCloudProfile?.status,
+    tenantCloudProfile?.roomNo,
+  ]);
+
+  // Optional Express SSE listener (when running alongside server.ts in dev/Node)
   useEffect(() => {
     if (typeof EventSource === 'undefined' || expressAvailableRef.current === false) return;
     let es: EventSource | null = null;
@@ -417,12 +586,14 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
         });
         es.addEventListener('database_updated', () => {
           if (isSavingRef.current) return;
-          fetchLatestRef.current?.();
+          if (!isFirebaseAdmin) {
+            fetchLatestRef.current?.();
+          }
         });
         es.onerror = () => {
           es?.close();
           if (!closed && expressAvailableRef.current === true) {
-            reconnectTimer = setTimeout(connect, 8000);
+            reconnectTimer = setTimeout(connect, 10000);
           }
         };
       } catch {}
@@ -443,8 +614,7 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
           expressAvailableRef.current = false;
         }
       } catch {
-        // Retry once later only if not on static Firebase Hosting
-        expressAvailableRef.current = null;
+        expressAvailableRef.current = false;
       }
     };
 
@@ -455,224 +625,292 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
       if (reconnectTimer) clearTimeout(reconnectTimer);
       es?.close();
     };
-  }, []);
+  }, [isFirebaseAdmin]);
 
-  // Firebase Admin Google Sign-In (Popup)
-  const loginAdminWithGoogle = useCallback(async (): Promise<{
+  // Connect Admin Firebase Google Account (One-time per device; persists across sessions)
+  const connectAdminGoogle = useCallback(async (): Promise<{
     success: boolean;
     error?: string;
-    email?: string;
+    needsPinSetup?: boolean;
   }> => {
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      const user = cred.user;
-      const adminOk = await verifyAdminAccount(user);
-      if (!adminOk) {
+      const result = await signInWithPopup(auth, googleProvider);
+      const user = result.user;
+      const isValidAdmin = await verifyAdminAccount(user);
+      if (!isValidAdmin) {
         await signOut(auth);
+        setFirebaseUser(null);
+        setIsFirebaseAdmin(false);
         return {
           success: false,
-          error: `দুঃখিত, শুধুমাত্র অনুমোদিত এডমিন ইমেইল (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন লগইন করা যাবে।`,
+          error: `শুধুমাত্র কর্তৃপক্ষের অনুমোদিত Google অ্যাকাউন্ট (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন ক্লাউড সংযোগ করা যাবে।`,
         };
       }
+      setFirebaseUser(user);
       setIsFirebaseAdmin(true);
       setFirebaseConnected(true);
-      setIsOwner(true);
-      try {
-        localStorage.setItem(FIREBASE_ADMIN_HINT_KEY, '1');
-      } catch {}
-      const session: AuthSession = {
-        isLoggedIn: true,
-        role: 'admin',
-        name: user.displayName || 'হৃদয়',
-        title: 'কর্তৃপক্ষ (Firebase Auth)',
+      setSyncError(null);
+      const cfg = await fetchAdminPinConfigFromFirestore().catch(() => readLocalPinConfig());
+      setCloudPinConfig(cfg ?? null);
+      if (cfg) writeLocalPinConfig(cfg);
+      return { success: true, needsPinSetup: !cfg };
+    } catch (err: unknown) {
+      const mapped = mapFirebaseAuthErrorBn(err);
+      return {
+        success: false,
+        error: mapped.message,
       };
-      saveSession(session);
-      return { success: true, email: user.email || ADMIN_GOOGLE_EMAIL };
-    } catch (error: any) {
-      const code = error?.code || '';
-      const msg =
-        code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request'
-          ? 'Google লগইন উইন্ডোটি বন্ধ করা হয়েছে।'
-          : code === 'auth/popup-blocked'
-          ? 'ব্রাউজার লগইন পপআপ ব্লক করেছে। ব্রাউজার থেকে পপআপ অনুমতি দিয়ে আবার চেষ্টা করুন।'
-          : code === 'auth/unauthorized-domain'
-          ? `এই ওয়েবসাইট ডোমেইন (${typeof window !== 'undefined' ? window.location.hostname : ''}) Firebase Console → Authentication → Authorized domains-এ যুক্ত করুন।`
-          : code === 'auth/network-request-failed'
-          ? 'ইন্টারনেট সংযোগ সমস্যার কারণে Google লগইন সম্পন্ন হয়নি।'
-          : error?.message || 'Firebase Google এডমিন লগইন ব্যর্থ হয়েছে।';
-      return { success: false, error: msg };
     }
-  }, [saveSession]);
+  }, []);
 
-  // Firebase Tenant Google Sign-In (with Admin Approval)
-  const loginTenantWithGoogle = useCallback(
-    async (roomNo: number, phone?: string, tenantName?: string): Promise<TenantLoginResult> => {
-      try {
-        const cred = await signInWithPopup(auth, googleProvider);
-        const user = cred.user;
-        const adminOk = await verifyAdminAccount(user);
-        if (adminOk) {
-          return {
-            success: false,
-            error: 'এটি এডমিন একাউন্ট! অনুগ্রহ করে "এডমিন" ট্যাব থেকে লগইন করুন।',
-          };
-        }
-
-        const profile = await registerOrRequestTenantAccess(user, roomNo, phone, tenantName);
-        setFirebaseTenantProfile(profile);
-
-        if (profile.approved && profile.status === 'approved') {
-          const session: AuthSession = {
-            isLoggedIn: true,
-            role: 'tenant',
-            name: profile.displayName || `ভাড়াটিয়া (রুম ${profile.roomNo})`,
-            roomNo: profile.roomNo,
-            roomId: `room-${profile.roomNo}`,
-            floor: ROOM_FLOOR_MAP[profile.roomNo] || 2,
-            phone: profile.phone,
-          };
-          saveSession(session);
-          setIsOwner(false);
-          return {
-            success: true,
-            user: {
-              roomNo: profile.roomNo,
-              roomId: `room-${profile.roomNo}`,
-              floor: ROOM_FLOOR_MAP[profile.roomNo] || 2,
-              name: profile.displayName,
-              phone: profile.phone,
-            },
-          };
-        }
-
-        if (profile.status === 'rejected') {
-          return {
-            success: false,
-            rejected: true,
-            error: 'আপনার রুমের লগইন অনুরোধ এডমিন কর্তৃক বাতিল করা হয়েছে। হৃদয় (01939022271) এর সাথে যোগাযোগ করুন।',
-          };
-        }
-
-        return {
-          success: false,
-          pendingApproval: true,
-          error: `রুম ${profile.roomNo}-এর Google একাউন্ট নিবন্ধিত হয়েছে! এডমিন হৃদয় অনুমতি দিলেই প্রবেশ করতে পারবেন।`,
-        };
-      } catch (error: any) {
-        const code = error?.code || '';
-        const msg =
-          code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request'
-            ? 'Google লগইন পপআপ বন্ধ করা হয়েছে।'
-            : code === 'auth/popup-blocked'
-            ? 'ব্রাউজার লগইন পপআপ ব্লক করেছে। পপআপ অনুমতি দিয়ে আবার চেষ্টা করুন।'
-            : code === 'auth/unauthorized-domain'
-            ? `এই ডোমেইনটি (${typeof window !== 'undefined' ? window.location.hostname : ''}) Firebase Authorized Domains-এ যুক্ত করা হয়নি।`
-            : code === 'auth/network-request-failed'
-            ? 'নেটওয়ার্ক সমস্যার কারণে লগইন করা যায়নি। ইন্টারনেট সংযোগ চেক করুন।'
-            : error?.message || 'Google ভাড়াটিয়া লগইন ব্যর্থ।';
-        return {
-          success: false,
-          error: msg,
-        };
+  // First-run PIN setup (zero hardcoded PIN in code)
+  const setupAdminPin = useCallback(
+    async (newPin: string): Promise<AdminLoginResult> => {
+      const cleanPin = toEnDigits(newPin).trim();
+      if (cleanPin.length < 4) {
+        return { success: false, error: 'নতুন পিন কমপক্ষে ৪ সংখ্যার হতে হবে।' };
       }
-    },
-    [saveSession]
-  );
 
-  // 1. Admin PIN Login (Express Server verified Online + verified-session Offline fallback)
-  const loginAdmin = useCallback(
-    async (pin: string): Promise<{ success: boolean; error?: string; offline?: boolean }> => {
-      const cleanPin = pin.trim();
-      try {
-        const res = await fetch('/api/auth/admin-login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin: cleanPin }),
-        });
-        if (!isJsonResponse(res)) {
-          expressAvailableRef.current = false;
-          return {
-            success: false,
-            error: 'ক্লাউড হোস্টিং মোডে এডমিন পিনের বদলে Google এডমিন লগইন ব্যবহার করুন।',
-          };
-        }
-        expressAvailableRef.current = true;
-        const data = await res.json();
-        if (res.ok && data.success) {
-          setIsOnline(true);
-          setAdminPin(cleanPin);
-          try {
-            localStorage.setItem(ADMIN_PIN_STORAGE_KEY, cleanPin);
-            localStorage.setItem(VERIFIED_ADMIN_PIN_KEY, cleanPin);
-          } catch {}
-          const session: AuthSession = {
-            isLoggedIn: true,
-            role: 'admin',
-            name: data.name || 'হৃদয়',
-            title: data.title && !String(data.title).includes('পরিচালক') ? data.title : 'কর্তৃপক্ষ',
-          };
-          saveSession(session);
-          setIsOwner(true);
-          return { success: true, offline: false };
-        } else {
-          return { success: false, error: data.error || 'ভুল পিন কোড! এডমিন লগইন ব্যর্থ।' };
-        }
-      } catch {
-        setIsOnline(false);
-        let expectedPin = '';
+      if (isFirebaseAdmin && auth.currentUser) {
         try {
-          expectedPin = localStorage.getItem(VERIFIED_ADMIN_PIN_KEY) || '';
-        } catch {}
-
-        if (expectedPin && cleanPin === expectedPin) {
+          const cfg = await saveAdminPinConfigToFirestore(cleanPin, auth.currentUser.uid);
+          setCloudPinConfig(cfg);
+          writeLocalPinConfig(cfg);
           setAdminPin(cleanPin);
           try {
-            localStorage.setItem(ADMIN_PIN_STORAGE_KEY, cleanPin);
+            localStorage.removeItem(TENANT_TOKEN_STORAGE_KEY);
           } catch {}
-          const session: AuthSession = {
+          saveSession({
             isLoggedIn: true,
             role: 'admin',
             name: 'হৃদয়',
             title: 'কর্তৃপক্ষ',
-          };
-          saveSession(session);
+          });
           setIsOwner(true);
-          return { success: true, offline: true };
+          return { success: true, offline: false };
+        } catch {
+          return { success: false, error: 'Firestore-এ পিন সেভ করা যায়নি। পুনরায় চেষ্টা করুন।' };
         }
-        return {
-          success: false,
-          error: expectedPin
-            ? 'অফলাইন লগইন: ভুল পিন কোড! সঠিক এডমিন পিন দিন।'
-            : 'অফলাইন অবস্থায় প্রথমবার পিন যাচাই করা সম্ভব নয়; অনলাইনে এসে Google বা এডমিন পিন দিয়ে লগইন করুন।',
-        };
       }
+
+      if (expressAvailableRef.current !== false && navigator.onLine) {
+        try {
+          const res = await fetchWithTimeout(
+            '/api/auth/setup-pin',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ newPin: cleanPin }),
+            },
+            5000
+          );
+          if (isJsonResponse(res)) {
+            const data = await res.json();
+            if (res.ok && data.success) {
+              setAdminPin(cleanPin);
+              if (data.adminToken) {
+                setAdminToken(data.adminToken);
+                localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, data.adminToken);
+              }
+              saveSession({
+                isLoggedIn: true,
+                role: 'admin',
+                name: data.name || 'হৃদয়',
+                title: 'কর্তৃপক্ষ',
+              });
+              setIsOwner(true);
+              return { success: true, offline: false };
+            }
+            return { success: false, error: data.error || 'পিন সেটআপ ব্যর্থ।' };
+          }
+        } catch {}
+      }
+
+      return {
+        success: false,
+        needsGoogleConnect: true,
+        error: 'প্রথমবার পিন সেট করতে অনুগ্রহ করে আগে Google ক্লাউড ভেরিফাই করুন।',
+      };
     },
-    [saveSession]
+    [isFirebaseAdmin, saveSession]
   );
 
-  // 2. Admin Logout (also signs out Firebase Auth & clears cached PII)
+  // PIN-Only Admin Login (Verifies against Firestore salted hash -> local salted offline cache -> Express fallback)
+  const loginAdmin = useCallback(
+    async (pin: string): Promise<AdminLoginResult> => {
+      const cleanPin = toEnDigits(pin).trim();
+      if (!cleanPin) {
+        return { success: false, error: 'অনুগ্রহ করে এডমিন পিন কোড দিন।' };
+      }
+
+      const completeAdminSuccess = (offlineMode: boolean) => {
+        setAdminPin(cleanPin);
+        try {
+          localStorage.removeItem(TENANT_TOKEN_STORAGE_KEY);
+        } catch {}
+        saveSession({
+          isLoggedIn: true,
+          role: 'admin',
+          name: 'হৃদয়',
+          title: 'কর্তৃপক্ষ',
+        });
+        setIsOwner(true);
+        return { success: true, offline: offlineMode };
+      };
+
+      // 1. Primary Cloud Path: Firebase Auth Admin connected
+      if (isFirebaseAdmin && auth.currentUser) {
+        let remoteCfg: AdminPinConfigDoc | null = cloudPinConfig ?? null;
+        if (navigator.onLine) {
+          try {
+            remoteCfg = await fetchAdminPinConfigFromFirestore();
+            setCloudPinConfig(remoteCfg);
+            if (remoteCfg) writeLocalPinConfig(remoteCfg);
+          } catch {}
+        }
+
+        if (remoteCfg) {
+          const valid = await verifyPinAgainstConfig(cleanPin, remoteCfg);
+          if (valid) {
+            return completeAdminSuccess(!navigator.onLine);
+          }
+          return { success: false, error: 'ভুল পিন কোড! সঠিক এডমিন পিন দিন।' };
+        }
+
+        // First-time bridge: if Firestore pinLock is not seeded yet, check Express or local config and auto-migrate to Firestore
+        if (expressAvailableRef.current !== false && navigator.onLine) {
+          try {
+            const res = await fetchWithTimeout(
+              '/api/auth/admin-login',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ pin: cleanPin }),
+              },
+              5000
+            );
+            if (isJsonResponse(res)) {
+              const data = await res.json();
+              if (res.ok && data.success) {
+                if (data.adminToken) {
+                  setAdminToken(data.adminToken);
+                  localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, data.adminToken);
+                }
+                const savedCfg = await saveAdminPinConfigToFirestore(cleanPin, auth.currentUser.uid);
+                setCloudPinConfig(savedCfg);
+                writeLocalPinConfig(savedCfg);
+                return completeAdminSuccess(false);
+              }
+              if (data.needsPinSetup) {
+                return { success: false, needsPinSetup: true, error: data.error };
+              }
+              return { success: false, error: data.error || 'ভুল পিন কোড!' };
+            } else {
+              expressAvailableRef.current = false;
+            }
+          } catch {}
+        }
+
+        const localCfg = readLocalPinConfig();
+        if (localCfg) {
+          const validLocal = await verifyPinAgainstConfig(cleanPin, localCfg);
+          if (validLocal) {
+            if (navigator.onLine) {
+              const savedCfg = await saveAdminPinConfigToFirestore(cleanPin, auth.currentUser.uid).catch(() => localCfg);
+              setCloudPinConfig(savedCfg);
+              writeLocalPinConfig(savedCfg);
+            }
+            return completeAdminSuccess(!navigator.onLine);
+          }
+          return { success: false, error: 'ভুল পিন কোড! সঠিক এডমিন পিন দিন।' };
+        }
+
+        return {
+          success: false,
+          needsPinSetup: true,
+          error: 'প্রথমবার ব্যবহারের জন্য আপনার নতুন এডমিন গোপন পিন সেট করুন।',
+        };
+      }
+
+      // 2. Offline / Previously verified local PIN cache
+      const cachedPinCfg = readLocalPinConfig();
+      if (!navigator.onLine && cachedPinCfg) {
+        const ok = await verifyPinAgainstConfig(cleanPin, cachedPinCfg);
+        if (ok) return completeAdminSuccess(true);
+        return { success: false, error: 'ভুল পিন কোড! সঠিক এডমিন পিন দিন।' };
+      }
+
+      // 3. Express fallback when Google Cloud not yet linked (e.g. AI Studio preview)
+      if (expressAvailableRef.current !== false && navigator.onLine) {
+        try {
+          const res = await fetchWithTimeout(
+            '/api/auth/admin-login',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ pin: cleanPin }),
+            },
+            5000
+          );
+          if (isJsonResponse(res)) {
+            expressAvailableRef.current = true;
+            const data = await res.json();
+            if (res.ok && data.success) {
+              if (data.adminToken) {
+                setAdminToken(data.adminToken);
+                localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, data.adminToken);
+              }
+              return completeAdminSuccess(false);
+            }
+            if (data.needsPinSetup) {
+              return { success: false, needsPinSetup: true, error: data.error };
+            }
+            return { success: false, error: data.error || 'ভুল পিন কোড! এডমিন লগইন ব্যর্থ।' };
+          }
+          expressAvailableRef.current = false;
+        } catch {
+          expressAvailableRef.current = false;
+        }
+      }
+
+      // 4. Static host before first Google connect -> prompt 1-tap Google Cloud verify
+      if (cachedPinCfg) {
+        const ok = await verifyPinAgainstConfig(cleanPin, cachedPinCfg);
+        if (ok) return completeAdminSuccess(!navigator.onLine);
+      }
+
+      return {
+        success: false,
+        needsGoogleConnect: true,
+        error: 'সব ফোনে Online Cloud Sync চালু করতে প্রথমবার Google অ্যাকাউন্ট ভেরিফাই করুন।',
+      };
+    },
+    [cloudPinConfig, isFirebaseAdmin, saveSession]
+  );
+
+  // Lock Admin PIN session while preserving Google Auth token in IndexedDB for instant PIN-only re-entry
   const logoutAdmin = useCallback(() => {
     setAdminPin('');
+    setAdminToken('');
     setIsOwner(false);
-    setIsFirebaseAdmin(false);
-    if (auth.currentUser) {
-      signOut(auth).catch(() => {});
-    }
-    try {
-      localStorage.removeItem(ADMIN_PIN_STORAGE_KEY);
-      localStorage.removeItem(FIREBASE_ADMIN_HINT_KEY);
-      localStorage.removeItem(TENANT_TOKEN_STORAGE_KEY);
-    } catch {}
-    clearSensitiveLocalCache();
-    const session: AuthSession = {
+    migrationRanForUidRef.current = null;
+    clearAuthOnlyKeys();
+    saveSession({
       isLoggedIn: false,
       role: 'guest',
       name: 'অতিথি দর্শক',
-    };
-    saveSession(session);
+    });
   }, [saveSession]);
 
-  // 3. Tenant Login with Admin Approval (Works BOTH Online & Offline)
+  // Explicit full Google sign-out (optional button in modal)
+  const disconnectCloudAccount = useCallback(async () => {
+    logoutAdmin();
+    try {
+      await signOut(auth);
+    } catch {}
+  }, [logoutAdmin]);
+
+  // Tenant Login via Firebase Google Auth + Admin Approval in Firestore (with offline cache fallback)
   const loginTenant = useCallback(
     async (
       roomNo: number,
@@ -682,245 +920,197 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
       localApprovals?: TenantLoginApproval[]
     ): Promise<TenantLoginResult> => {
       const num = Number(roomNo);
-      try {
-        const res = await fetch('/api/auth/tenant-login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ roomNo: num, phone, tenantName }),
-        });
-        if (!isJsonResponse(res)) {
-          throw new Error('EXPRESS_UNAVAILABLE');
-        }
-        const data = await res.json();
-        expressAvailableRef.current = true;
-        setIsOnline(true);
 
-        if (Array.isArray(data.loginApprovals)) {
-          writeCachedApprovals(data.loginApprovals);
-        }
-
-        if (res.ok && data.success) {
-          const session: AuthSession = {
-            isLoggedIn: true,
-            role: 'tenant',
-            name: data.user.name || `ভাড়াটিয়া (রুম ${num})`,
-            roomNo: data.user.roomNo,
-            roomId: data.user.roomId,
-            floor: data.user.floor,
-            phone: data.user.phone,
-          };
-          setAdminPin('');
-          setIsOwner(false);
-          try {
-            localStorage.removeItem(ADMIN_PIN_STORAGE_KEY);
-            localStorage.removeItem(FIREBASE_ADMIN_HINT_KEY);
-            if (data.tenantToken) {
-              localStorage.setItem(TENANT_TOKEN_STORAGE_KEY, data.tenantToken);
-            }
-          } catch {}
-          saveSession(session);
-          return { success: true, user: data.user, offline: false };
-        } else {
-          return {
-            success: false,
-            error: data.error || 'ভাড়াটিয়া লগইন ব্যর্থ।',
-            pendingApproval: Boolean(data.pendingApproval),
-            rejected: Boolean(data.rejected),
-            updatedApprovals: data.loginApprovals,
-          };
-        }
-      } catch {
-        setIsOnline(false);
-        const cachedDb = readCachedDb();
-        const roomsList = localRooms && localRooms.length > 0 ? localRooms : cachedDb?.rooms || [];
-        const room = roomsList.find((r) => r.no === num) || {
-          id: `room-${num}`,
-          no: num,
-          floor: ROOM_FLOOR_MAP[num] || 2,
-          name: tenantName || `রুম ${num}-এর ভাড়াটিয়া`,
-          phone: phone || '',
-          rent: 0,
-          rate: 12,
-          isOccupied: false,
-        };
-
-        if (phone && room.phone && room.phone.trim()) {
-          const cleanInput = normalizeDigits(phone);
-          const cleanRoomPhone = normalizeDigits(room.phone);
+      // Primary Static Hosting & Multi-Phone Cloud Auth path
+      if (navigator.onLine) {
+        try {
+          let targetUser =
+            auth.currentUser &&
+            (auth.currentUser.email || '').trim().toLowerCase() !== ADMIN_GOOGLE_EMAIL.toLowerCase()
+              ? auth.currentUser
+              : null;
+          if (!targetUser) {
+            const cred = await signInWithPopup(auth, googleProvider);
+            targetUser = cred.user;
+          }
           if (
-            cleanInput &&
-            cleanRoomPhone &&
-            !cleanRoomPhone.includes(cleanInput) &&
-            !cleanInput.includes(cleanRoomPhone)
+            targetUser &&
+            (targetUser.email || '').trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase()
           ) {
             return {
               success: false,
-              offline: true,
-              error: `রুম ${num}-এর জন্য প্রদত্ত মোবাইল নম্বরটি মিলছে না!`,
+              error:
+                'এটি এডমিনের Google অ্যাকাউন্ট। ভাড়াটিয়া হিসেবে প্রবেশ করতে আপনার ব্যক্তিগত Google অ্যাকাউন্ট নির্বাচন করুন।',
             };
           }
+          if (targetUser) {
+            const profile = await registerOrRequestTenantAccess(
+              targetUser,
+              num,
+              phone,
+              tenantName
+            );
+            setTenantCloudProfile(profile);
+            setFirebaseUser(targetUser);
+            setFirebaseConnected(true);
+            setSyncError(null);
+
+            if (profile.approved && profile.status === 'approved') {
+              setAdminPin('');
+              setAdminToken('');
+              setIsOwner(false);
+              saveSession({
+                isLoggedIn: true,
+                role: 'tenant',
+                name: profile.displayName || `ভাড়াটিয়া (রুম ${num})`,
+                roomNo: profile.roomNo,
+                roomId: `room-${profile.roomNo}`,
+                floor: ROOM_FLOOR_MAP[profile.roomNo] || 2,
+                phone: profile.phone || '',
+              });
+              return {
+                success: true,
+                offline: false,
+                user: {
+                  roomNo: profile.roomNo,
+                  roomId: `room-${profile.roomNo}`,
+                  floor: ROOM_FLOOR_MAP[profile.roomNo] || 2,
+                  name: profile.displayName,
+                  phone: profile.phone,
+                },
+              };
+            }
+
+            if (profile.status === 'rejected') {
+              return {
+                success: false,
+                rejected: true,
+                error:
+                  'আপনার লগইন অনুরোধ এডমিন (হৃদয়) কর্তৃক অনুমোদিত হয়নি। অনুগ্রহ করে 01939022271 / 09638194963 নম্বরে যোগাযোগ করুন।',
+              };
+            }
+
+            return {
+              success: false,
+              pendingApproval: true,
+              error: `রুম ${profile.roomNo}-এ লগইনের অনুরোধ Firebase ক্লাউডে পাঠানো হয়েছে। এডমিন অনুমতি দিলে স্বয়ংক্রিয়ভাবে লগইন সম্পন্ন হবে।`,
+            };
+          }
+        } catch (err: unknown) {
+          const mapped = mapFirebaseAuthErrorBn(err);
+          if (!mapped.isOfflineOrNetwork) {
+            return { success: false, error: mapped.message };
+          }
         }
+      }
 
-        const approvals = readCachedApprovals(localApprovals);
-        const existingIdx = approvals.findIndex((a) => Number(a.roomNo) === num);
-        const existing = existingIdx >= 0 ? approvals[existingIdx] : null;
-        const resolvedName = (tenantName && tenantName.trim()) || room.name || `রুম ${num}-এর ভাড়াটিয়া`;
-        const resolvedPhone = (phone && phone.trim()) || room.phone || '';
+      // Offline / Cached Approval fallback
+      const cachedDb = readCachedDb();
+      const roomsList = localRooms && localRooms.length > 0 ? localRooms : cachedDb?.rooms || [];
+      const room = roomsList.find((r) => r.no === num) || {
+        id: `room-${num}`,
+        no: num,
+        floor: ROOM_FLOOR_MAP[num] || 2,
+        name: tenantName || `রুম ${num}-এর ভাড়াটিয়া`,
+        phone: phone || '',
+        rent: 0,
+        rate: 12,
+        isOccupied: false,
+      };
 
-        if (existing && existing.status === 'approved') {
-          const session: AuthSession = {
-            isLoggedIn: true,
-            role: 'tenant',
-            name: resolvedName,
-            roomNo: room.no,
-            roomId: room.id,
-            floor: room.floor,
-            phone: resolvedPhone,
-          };
-          setAdminPin('');
-          setIsOwner(false);
-          try {
-            localStorage.removeItem(ADMIN_PIN_STORAGE_KEY);
-          } catch {}
-          saveSession(session);
-          return {
-            success: true,
-            offline: true,
-            user: {
-              roomNo: room.no,
-              roomId: room.id,
-              floor: room.floor,
-              name: resolvedName,
-              phone: resolvedPhone,
-              rent: room.rent,
-            },
-          };
-        }
-
-        if (existing && existing.status === 'rejected') {
+      if (phone && room.phone && room.phone.trim()) {
+        const cleanInput = normalizeDigits(phone);
+        const cleanRoomPhone = normalizeDigits(room.phone);
+        if (
+          cleanInput &&
+          cleanRoomPhone &&
+          !cleanRoomPhone.includes(cleanInput) &&
+          !cleanInput.includes(cleanRoomPhone)
+        ) {
           return {
             success: false,
-            rejected: true,
-            offline: true,
-            error:
-              'আপনার লগইন অনুরোধ এডমিন (হৃদয়) কর্তৃক অনুমোদিত হয়নি। অনুগ্রহ করে 01939022271 / 09638194963 নম্বরে যোগাযোগ করুন।',
+            offline: !navigator.onLine,
+            error: `রুম ${num}-এর জন্য প্রদত্ত মোবাইল নম্বরটি মিলছে না!`,
           };
         }
+      }
 
-        const nowIso = new Date().toISOString();
-        const pendingEntry: TenantLoginApproval = {
-          id: existing?.id || `approval-room-${num}`,
-          roomNo: num,
-          tenantName: resolvedName,
+      const approvals = readCachedApprovals(localApprovals);
+      const existing = approvals.find((a) => Number(a.roomNo) === num);
+      if (existing && existing.status === 'approved') {
+        const resolvedName = (tenantName && tenantName.trim()) || room.name || `রুম ${num}-এর ভাড়াটিয়া`;
+        const resolvedPhone = (phone && phone.trim()) || room.phone || '';
+        setAdminPin('');
+        setAdminToken('');
+        setIsOwner(false);
+        saveSession({
+          isLoggedIn: true,
+          role: 'tenant',
+          name: resolvedName,
+          roomNo: room.no,
+          roomId: room.id,
+          floor: room.floor,
           phone: resolvedPhone,
-          status: 'pending',
-          requestedAt: existing?.requestedAt || nowIso,
-          updatedAt: nowIso,
-        };
-        const nextApprovals = [...approvals];
-        if (existingIdx >= 0) nextApprovals[existingIdx] = pendingEntry;
-        else nextApprovals.push(pendingEntry);
-        writeCachedApprovals(nextApprovals);
-
+        });
         return {
-          success: false,
-          pendingApproval: true,
+          success: true,
           offline: true,
-          updatedApprovals: nextApprovals,
-          error: `অফলাইন মোড: রুম ${num}-এ লগইনের অনুরোধ সংরক্ষিত হয়েছে। কর্তৃপক্ষ হৃদয় (এডমিন) অনুমতি দিলে লগইন সম্পন্ন হবে।`,
+          user: { roomNo: room.no, roomId: room.id, floor: room.floor, name: resolvedName, phone: resolvedPhone },
         };
       }
+
+      return {
+        success: false,
+        offline: !navigator.onLine,
+        needsGoogleSignIn: navigator.onLine,
+        error: navigator.onLine
+          ? 'ভাড়াটিয়া লগইনের জন্য Google অ্যাকাউন্ট দিয়ে যাচাই করুন।'
+          : 'ইন্টারনেট সংযোগ নেই। অনলাইন হয়ে ভাড়াটিয়া লগইন করুন।',
+      };
     },
     [saveSession]
   );
 
-  // 4. General User Login (Works BOTH Online & Offline)
+  // General User Login (local read-only guest session)
   const loginUser = useCallback(
     async (name: string): Promise<{ success: boolean; error?: string; offline?: boolean }> => {
       const cleanName = (name && name.trim()) || 'সাধারণ ইউজার';
-      try {
-        if (expressAvailableRef.current !== false) {
-          const res = await fetch('/api/auth/user-login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: cleanName }),
-          });
-          if (isJsonResponse(res)) {
-            expressAvailableRef.current = true;
-            const data = await res.json();
-            setIsOnline(true);
-            if (res.ok && data.success) {
-              const session: AuthSession = {
-                isLoggedIn: true,
-                role: 'user',
-                name: data.user.name || cleanName,
-              };
-              setAdminPin('');
-              setIsOwner(false);
-              try {
-                localStorage.removeItem(ADMIN_PIN_STORAGE_KEY);
-                localStorage.removeItem(FIREBASE_ADMIN_HINT_KEY);
-              } catch {}
-              saveSession(session);
-              return { success: true, offline: false };
-            } else {
-              return { success: false, error: data.error || 'ইউজার লগইন ব্যর্থ।' };
-            }
-          } else {
-            expressAvailableRef.current = false;
-          }
-        }
-        const session: AuthSession = {
-          isLoggedIn: true,
-          role: 'user',
-          name: cleanName,
-        };
-        setAdminPin('');
-        setIsOwner(false);
-        try {
-          localStorage.removeItem(ADMIN_PIN_STORAGE_KEY);
-          localStorage.removeItem(FIREBASE_ADMIN_HINT_KEY);
-        } catch {}
-        saveSession(session);
-        return { success: true, offline: !navigator.onLine };
-      } catch {
-        setIsOnline(false);
-        const session: AuthSession = {
-          isLoggedIn: true,
-          role: 'user',
-          name: cleanName,
-        };
-        setAdminPin('');
-        setIsOwner(false);
-        try {
-          localStorage.removeItem(ADMIN_PIN_STORAGE_KEY);
-          localStorage.removeItem(FIREBASE_ADMIN_HINT_KEY);
-        } catch {}
-        saveSession(session);
-        return { success: true, offline: true };
-      }
+      setAdminPin('');
+      setAdminToken('');
+      setIsOwner(false);
+      saveSession({
+        isLoggedIn: true,
+        role: 'user',
+        name: cleanName,
+      });
+      return { success: true, offline: !navigator.onLine };
     },
     [saveSession]
   );
 
-  // 5. Admin Approval Action (Syncs to Local, Server AND Firestore)
+  // Admin Approval Action -> writes directly to Firestore (+ mirrors Express/cache)
   const approveTenantLogin = useCallback(
     async (
       roomNo: number,
       status: 'approved' | 'rejected' | 'pending',
       tenantName?: string,
       phone?: string,
-      currentApprovals?: TenantLoginApproval[]
+      currentApprovals?: TenantLoginApproval[],
+      approvalId?: string
     ): Promise<{ success: boolean; loginApprovals?: TenantLoginApproval[]; offline?: boolean; error?: string }> => {
-      const activePin = adminPin || '';
       const nowIso = new Date().toISOString();
-
       const existingList = readCachedApprovals(currentApprovals);
-      const idx = existingList.findIndex((a) => Number(a.roomNo) === roomNo);
+      const idx = existingList.findIndex(
+        (a) => (approvalId && a.id === approvalId) || Number(a.roomNo) === roomNo
+      );
+      const targetId = approvalId || (idx >= 0 ? existingList[idx].id : `approval-room-${roomNo}`);
       const localEntry: TenantLoginApproval = {
-        id: idx >= 0 ? existingList[idx].id : `approval-room-${roomNo}`,
+        id: targetId,
         roomNo,
-        tenantName: (tenantName && tenantName.trim()) || (idx >= 0 ? existingList[idx].tenantName : '') || `রুম ${roomNo} ভাড়াটিয়া`,
+        tenantName:
+          (tenantName && tenantName.trim()) ||
+          (idx >= 0 ? existingList[idx].tenantName : '') ||
+          `রুম ${roomNo} ভাড়াটিয়া`,
         phone: (phone && phone.trim()) || (idx >= 0 ? existingList[idx].phone : '') || '',
         status,
         requestedAt: idx >= 0 ? existingList[idx].requestedAt : nowIso,
@@ -933,71 +1123,45 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
       localNext.sort((a, b) => a.roomNo - b.roomNo);
       writeCachedApprovals(localNext);
 
-      if (isFirebaseAdmin && navigator.onLine) {
-        updateTenantApprovalInFirestore(localEntry).catch((e) => {
-          console.error('Firestore approval sync error:', e);
-        });
+      if (isFirebaseAdmin && auth.currentUser) {
+        try {
+          await updateTenantApprovalInFirestore(localEntry);
+        } catch (err: any) {
+          return {
+            success: false,
+            error: err?.message || 'Firestore-এ অনুমতি আপডেট ব্যর্থ হয়েছে।',
+            loginApprovals: localNext,
+          };
+        }
       }
 
-      if (expressAvailableRef.current === false) {
-        return { success: true, loginApprovals: localNext, offline: false };
+      if (expressAvailableRef.current === true) {
+        fetchWithTimeout(
+          '/api/auth/approval-action',
+          {
+            method: 'POST',
+            headers: buildAdminHeaders(true),
+            body: JSON.stringify({ roomNo, status, tenantName, phone, adminPin: adminPin || undefined }),
+          },
+          5000
+        ).catch(() => {});
       }
 
-      try {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (activePin) headers['x-admin-pin'] = activePin;
-        if (isFirebaseAdmin && auth.currentUser) {
-          try {
-            headers['x-firebase-id-token'] = await auth.currentUser.getIdToken();
-          } catch {}
-        }
-        const res = await fetch('/api/auth/approval-action', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ roomNo, status, tenantName, phone, adminPin: activePin }),
-        });
-        if (!isJsonResponse(res)) {
-          expressAvailableRef.current = false;
-          return { success: true, loginApprovals: localNext, offline: false };
-        }
-        const data = await res.json();
-        if (res.ok && data.success) {
-          setIsOnline(true);
-          if (Array.isArray(data.loginApprovals)) {
-            writeCachedApprovals(data.loginApprovals);
-            return { success: true, loginApprovals: data.loginApprovals, offline: false };
-          }
-          return { success: true, loginApprovals: localNext, offline: false };
-        }
-        return { success: false, error: data.error || 'অনুমোদন আপডেট ব্যর্থ।', loginApprovals: localNext };
-      } catch {
-        if (!isFirebaseAdmin) {
-          setIsOnline(false);
-          updatePendingCount((c) => c + 1);
-        }
-        return { success: true, loginApprovals: localNext, offline: !navigator.onLine };
-      }
+      return { success: true, loginApprovals: localNext, offline: !navigator.onLine };
     },
-    [adminPin, isFirebaseAdmin, updatePendingCount]
+    [adminPin, buildAdminHeaders, isFirebaseAdmin]
   );
 
-  // 6. User / Tenant Logout
   const logoutUser = useCallback(() => {
-    setFirebaseTenantProfile(null);
-    if (auth.currentUser) {
-      signOut(auth).catch(() => {});
-    }
-    try {
-      localStorage.removeItem(TENANT_TOKEN_STORAGE_KEY);
-      localStorage.removeItem(FIREBASE_ADMIN_HINT_KEY);
-    } catch {}
-    clearSensitiveLocalCache();
-    const session: AuthSession = {
+    setAdminPin('');
+    setAdminToken('');
+    setIsOwner(false);
+    clearAuthOnlyKeys();
+    saveSession({
       isLoggedIn: false,
       role: 'guest',
       name: 'অতিথি দর্শক',
-    };
-    saveSession(session);
+    });
   }, [saveSession]);
 
   const logoutAll = useCallback(() => {
@@ -1012,8 +1176,7 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
     [loginAdmin]
   );
 
-  // Fetch latest database from Firestore (if signed in as Firebase Admin) OR Express server
-  // Deduplicated and guarded with AbortController timeout so slow connections never hang the UI
+  // Fetch latest database (Firestore primary when signed in; optional Express mirror fallback)
   const fetchLatestDatabase = useCallback(async (): Promise<AppDatabase | null> => {
     if (inFlightFetchRef.current) {
       return inFlightFetchRef.current;
@@ -1021,71 +1184,25 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
 
     const run = (async (): Promise<AppDatabase | null> => {
       try {
-        if (isFirebaseAdmin && navigator.onLine) {
-          const fsDb = await fetchAllFirestoreDatabaseForAdmin();
-          if (fsDb) {
-            setFirebaseConnected(true);
-            setIsOnline(true);
-            setLastUpdated(fsDb.lastUpdated || null);
-            lastFetchAtRef.current = Date.now();
-            return fsDb;
-          }
-        }
-
         if (expressAvailableRef.current === false) {
-          setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
           return null;
         }
 
-        const headers: Record<string, string> = {};
-        if (adminPin) {
-          headers['x-admin-pin'] = adminPin;
-        }
-        if (isFirebaseAdmin && auth.currentUser) {
-          try {
-            headers['x-firebase-id-token'] = await auth.currentUser.getIdToken();
-          } catch {}
-        }
-        try {
-          const tToken = localStorage.getItem(TENANT_TOKEN_STORAGE_KEY);
-          if (tToken) headers['x-tenant-token'] = tToken;
-        } catch {}
-
-        const res = await fetchWithTimeout('/api/database', { headers }, 5000);
-
+        const headers = buildAdminHeaders(false);
+        const res = await fetchWithTimeout('/api/database', { headers }, 4000);
         if (!isJsonResponse(res)) {
-          // Static hosting (e.g., Firebase Hosting Spark) returns index.html / non-JSON for /api/*
           expressAvailableRef.current = false;
-          setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
           return null;
         }
 
         expressAvailableRef.current = true;
         if (res.ok) {
           const json = await res.json();
-          setIsOnline(true);
-          lastFetchAtRef.current = Date.now();
-          if (json.isOwner || (authSession.role === 'admin' && authSession.isLoggedIn)) {
-            setIsOwner(true);
-          }
-          setLastUpdated(json.lastUpdated || null);
-          setSyncError(null);
-
           if (json.database && Array.isArray(json.database.rooms)) {
-            if (Array.isArray(json.database.loginApprovals)) {
-              writeCachedApprovals(json.database.loginApprovals);
-            }
             return json.database;
           }
-        } else {
-          setIsOnline(false);
         }
-      } catch (err: any) {
-        if (err?.name !== 'AbortError') {
-          console.warn('Could not fetch cloud database, using offline local:', err);
-        }
-        setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine : false);
-      }
+      } catch {}
       return null;
     })();
 
@@ -1095,17 +1212,30 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
     } finally {
       inFlightFetchRef.current = null;
     }
-  }, [adminPin, authSession.role, authSession.isLoggedIn, isFirebaseAdmin]);
+  }, [buildAdminHeaders]);
 
   useEffect(() => {
     fetchLatestRef.current = fetchLatestDatabase;
   }, [fetchLatestDatabase]);
 
-  // Save database to LocalStorage + Express Server + Firebase Cloud Firestore
+  // Primary Firestore Save + Local Cache + Optional Express Mirror
   const saveDatabaseOnline = useCallback(
     async (
       database: AppDatabase,
-      options?: { allowFullRoomUpdate?: boolean }
+      options?: {
+        allowFullRoomUpdate?: boolean;
+        granularity?:
+          | { type: 'room'; room: Room }
+          | { type: 'rooms'; rooms: Room[] }
+          | { type: 'shared'; record: JointMeterRecord }
+          | { type: 'delete-shared'; id: string }
+          | { type: 'bill'; bill: BillRecord }
+          | { type: 'bills'; bills: BillRecord[] }
+          | { type: 'delete-bill'; billId: string }
+          | { type: 'settings'; settings: BuildingSettings }
+          | { type: 'reset-all' }
+          | { type: 'full' };
+      }
     ): Promise<{ success: boolean; lastUpdated?: string; error?: string }> => {
       const nowStamp = new Date().toISOString();
       const dbWithTimestamp: AppDatabase = {
@@ -1113,8 +1243,7 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
         lastUpdated: nowStamp,
       };
 
-      // 1. Synchronous Offline Cache ONLY when signed in (never persist guest view)
-      if (isOwner || isFirebaseAdmin || authSession.role === 'tenant') {
+      if (isOwner || authSession.role === 'admin') {
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(dbWithTimestamp));
           localStorage.setItem('alam_khan_permanent_db', JSON.stringify(dbWithTimestamp));
@@ -1130,144 +1259,165 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
       setIsSyncing(true);
       isSavingRef.current = true;
 
-      let firestoreSynced = false;
       try {
-        // 2. If offline, queue pending sync count immediately
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          updatePendingCount((c) => c + 1);
-          setIsOnline(false);
-          return { success: true };
-        }
-
-        // 3. Push to Firebase Cloud Firestore if authenticated as Firebase Admin
+        // 1. Primary Cloud Database: Firebase Firestore
         if (isFirebaseAdmin && auth.currentUser) {
-          try {
+          const g = options?.granularity;
+          if (g?.type === 'room') {
+            await saveRoomToFirestore(g.room);
+          } else if (g?.type === 'rooms') {
+            await saveRoomsBatchToFirestore(g.rooms);
+          } else if (g?.type === 'shared') {
+            await saveSharedMeterToFirestore(g.record);
+          } else if (g?.type === 'delete-shared') {
+            await deleteSharedMeterFromFirestore(g.id);
+          } else if (g?.type === 'bill') {
+            await saveBillToFirestore(g.bill);
+          } else if (g?.type === 'bills') {
+            await saveBillsBatchToFirestore(g.bills);
+          } else if (g?.type === 'delete-bill') {
+            await deleteBillFromFirestore(g.billId);
+          } else if (g?.type === 'settings') {
+            await saveBuildingSettingsToFirestore(g.settings);
+          } else if (g?.type === 'reset-all') {
+            await clearAllFirestoreTransactionalDocs();
             await syncFullDatabaseToFirestore(dbWithTimestamp);
-            firestoreSynced = true;
-            setFirebaseConnected(true);
-            setLastUpdated(nowStamp);
-            setSyncError(null);
-            updatePendingCount(0);
-          } catch (fsErr: any) {
-            const msg = fsErr?.message || '';
-            if (msg.includes('Quota exceeded')) {
-              setFirebaseQuotaError(msg);
-            } else {
-              setSyncError(msg);
-            }
+          } else {
+            await syncFullDatabaseToFirestore(dbWithTimestamp);
           }
+          setFirebaseConnected(true);
+          setSyncError(null);
         }
 
-        // 4. Push to local Express persistence backend if available and Admin authorized
-        if (expressAvailableRef.current === false) {
-          setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
-          return { success: true, lastUpdated: nowStamp };
+        // 2. Optional Express mirror if running on self-hosted Node/AI Studio
+        if (expressAvailableRef.current === true && navigator.onLine) {
+          const allowFullRoomUpdate = Boolean(
+            options?.allowFullRoomUpdate && (isOwner || authSession.role === 'admin')
+          );
+          fetchWithTimeout(
+            '/api/database',
+            {
+              method: 'POST',
+              headers: buildAdminHeaders(true),
+              body: JSON.stringify({
+                database: dbWithTimestamp,
+                adminPin: adminPin || undefined,
+                allowFullRoomUpdate,
+              }),
+            },
+            6000
+          ).catch(() => {});
         }
 
-        const activePin = adminPin || '';
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (activePin) headers['x-admin-pin'] = activePin;
-        if (isFirebaseAdmin && auth.currentUser) {
-          try {
-            headers['x-firebase-id-token'] = await auth.currentUser.getIdToken();
-          } catch {}
-        }
-
-        const allowFullRoomUpdate = Boolean(
-          options?.allowFullRoomUpdate && (isOwner || isFirebaseAdmin || authSession.role === 'admin')
-        );
-        const res = await fetch('/api/database', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            database: dbWithTimestamp,
-            adminPin: activePin,
-            allowFullRoomUpdate,
-          }),
-        });
-
-        if (!isJsonResponse(res)) {
-          expressAvailableRef.current = false;
-          setIsOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
-          return { success: true, lastUpdated: nowStamp };
-        }
-
-        const data = await res.json();
-        if (res.ok && data.success) {
-          setIsOnline(true);
-          setLastUpdated(data.lastUpdated || nowStamp);
-          if (!isFirebaseAdmin || firestoreSynced) {
-            setSyncError(null);
-            updatePendingCount(0);
-          }
-          return { success: true, lastUpdated: data.lastUpdated || nowStamp };
-        } else {
-          return { success: true, error: data.error };
-        }
-      } catch {
-        if (!firestoreSynced) {
+        if (!navigator.onLine) {
           updatePendingCount((c) => c + 1);
           setIsOnline(false);
+        } else {
+          setIsOnline(true);
+          updatePendingCount(0);
         }
-        return { success: true };
+
+        setLastUpdated(nowStamp);
+        return { success: true, lastUpdated: nowStamp };
+      } catch (err: any) {
+        const msg = err?.message || '';
+        if (msg.includes('Quota exceeded')) {
+          setSyncError('Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।');
+          return { success: false, error: 'Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।' };
+        }
+        updatePendingCount((c) => c + 1);
+        return { success: true, error: msg || 'ক্লাউড সিঙ্ক অপেক্ষমাণ রয়েছে।' };
       } finally {
         setIsSyncing(false);
         isSavingRef.current = false;
       }
     },
-    [adminPin, authSession.role, isOwner, isFirebaseAdmin, updatePendingCount]
+    [adminPin, authSession.role, buildAdminHeaders, isFirebaseAdmin, isOwner, updatePendingCount]
   );
 
-  // Manual Force Sync Trigger (used by OfflineSyncBanner)
+  // Manual Force Sync & Legacy Verification Trigger
   const syncPendingNow = useCallback(async (): Promise<{ success: boolean; message: string }> => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return { success: false, message: 'ইন্টারনেট সংযোগ নেই। সংযোগ এলে স্বয়ংক্রিয়ভাবে সিঙ্ক হবে।' };
     }
     const cached = readCachedDb();
-    if (!cached) {
-      return { success: false, message: 'সিঙ্ক করার মতো কোনো সংরক্ষিত ডেটা নেই।' };
+    if (!isFirebaseAdmin || !auth.currentUser) {
+      return {
+        success: false,
+        message: 'সব ফোনে ক্লাউড সিঙ্ক করতে আগে এডমিন প্যানেলে Google ও PIN দিয়ে লগইন করুন।',
+      };
     }
+
     setIsSyncing(true);
     try {
-      await saveDatabaseOnline(cached, { allowFullRoomUpdate: isOwner });
+      const mig = await runLegacyMigrationToFirestore(cached);
       updatePendingCount(0);
-      return { success: true, message: 'সকল ডেটা ক্লাউডে নিরাপদে সিঙ্ক হয়েছে!' };
+      if (mig?.migrated) {
+        return {
+          success: true,
+          message: `যাচাই ও মাইগ্রেশন সম্পন্ন (${mig.addedRooms} রুম, ${mig.addedBills} বিল Firestore ক্লাউডে যুক্ত হয়েছে)!`,
+        };
+      }
+      return { success: true, message: 'Firebase Firestore ক্লাউডের সাথে সকল ডেটা সম্পূর্ণ সিঙ্ক রয়েছে!' };
     } catch {
-      return { success: false, message: 'সিঙ্ক করার সময় সমস্যা হয়েছে।' };
+      return { success: false, message: 'ক্লাউড সিঙ্ক করার সময় সমস্যা হয়েছে।' };
     } finally {
       setIsSyncing(false);
     }
-  }, [saveDatabaseOnline, isOwner, updatePendingCount]);
+  }, [isFirebaseAdmin, runLegacyMigrationToFirestore, updatePendingCount]);
 
-  // Change PIN
+  // Change Admin PIN (Syncs across ALL Android phones via Firestore adminConfig/pinLock + Express/local)
   const changeAdminPin = useCallback(
     async (currentPin: string, newPin: string): Promise<{ success: boolean; error?: string }> => {
-      try {
-        const res = await fetch('/api/auth/change-pin', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ currentPin, newPin }),
-        });
-        const data = await res.json();
-        if (res.ok && data.success) {
-          setAdminPin(newPin);
-          setIsOwner(true);
-          try {
-            localStorage.setItem(ADMIN_PIN_STORAGE_KEY, newPin);
-            localStorage.setItem(VERIFIED_ADMIN_PIN_KEY, newPin);
-          } catch {}
-          return { success: true };
-        } else {
-          return { success: false, error: data.error || 'পিন পরিবর্তন ব্যর্থ হয়েছে।' };
-        }
-      } catch {
-        return { success: false, error: 'পিন পরিবর্তন করতে ইন্টারনেট সংযোগ প্রয়োজন।' };
+      const cleanCurrent = toEnDigits(currentPin).trim();
+      const cleanNew = toEnDigits(newPin).trim();
+      if (cleanNew.length < 4) {
+        return { success: false, error: 'নতুন পিন কমপক্ষে ৪ সংখ্যার হতে হবে।' };
       }
+
+      if (isFirebaseAdmin && auth.currentUser) {
+        const cfg = cloudPinConfig || (await fetchAdminPinConfigFromFirestore().catch(() => null)) || readLocalPinConfig();
+        if (cfg) {
+          const valid = await verifyPinAgainstConfig(cleanCurrent, cfg);
+          if (!valid) {
+            return { success: false, error: 'বর্তমান পিনটি সঠিক নয়!' };
+          }
+        }
+        const savedCfg = await saveAdminPinConfigToFirestore(cleanNew, auth.currentUser.uid);
+        setCloudPinConfig(savedCfg);
+        writeLocalPinConfig(savedCfg);
+        setAdminPin(cleanNew);
+      }
+
+      if (expressAvailableRef.current === true && navigator.onLine) {
+        try {
+          const res = await fetchWithTimeout(
+            '/api/auth/change-pin',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ currentPin: cleanCurrent, newPin: cleanNew }),
+            },
+            5000
+          );
+          if (isJsonResponse(res) && res.ok) {
+            const data = await res.json();
+            if (data.adminToken) {
+              setAdminToken(data.adminToken);
+              localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, data.adminToken);
+            }
+          }
+        } catch {}
+      }
+
+      setAdminPin(cleanNew);
+      setIsOwner(true);
+      return { success: true };
     },
-    []
+    [cloudPinConfig, isFirebaseAdmin]
   );
 
-  // 7. Submit Tenant Complaint / Help Message (Online + Offline + Firestore)
+  // Submit Tenant Complaint / Help Message -> Firestore primary
   const submitComplaint = useCallback(
     async (
       payload: Omit<ComplaintRecord, 'id' | 'status' | 'createdAt' | 'updatedAt'>
@@ -1282,46 +1432,31 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
         updatedAt: nowIso,
       };
 
-      let savedToFirestore = false;
-      if (auth.currentUser && navigator.onLine) {
+      if (auth.currentUser) {
         try {
           await saveComplaintToFirestore(localComplaint, auth.currentUser.uid);
-          savedToFirestore = true;
-        } catch (e) {
-          console.error('Firestore complaint error:', e);
-        }
+          return { success: true, complaint: localComplaint, offline: !navigator.onLine };
+        } catch {}
       }
 
-      if (expressAvailableRef.current !== false) {
+      if (expressAvailableRef.current === true && navigator.onLine) {
         try {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-          if (adminPin) headers['x-admin-pin'] = adminPin;
-          const tToken = localStorage.getItem(TENANT_TOKEN_STORAGE_KEY);
-          if (tToken) headers['x-tenant-token'] = tToken;
-
-          const res = await fetch('/api/complaints', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(localComplaint),
-          });
-          if (isJsonResponse(res)) {
-            expressAvailableRef.current = true;
+          const headers = buildAdminHeaders(true);
+          const res = await fetchWithTimeout(
+            '/api/complaints',
+            { method: 'POST', headers, body: JSON.stringify(localComplaint) },
+            6000
+          );
+          if (isJsonResponse(res) && res.ok) {
             const data = await res.json();
-            if (res.ok && data.success) {
-              setIsOnline(true);
-              return {
-                success: true,
-                complaint: data.complaint || localComplaint,
-                complaints: data.complaints,
-                offline: false,
-              };
-            }
-          } else {
-            expressAvailableRef.current = false;
+            return {
+              success: true,
+              complaint: data.complaint || localComplaint,
+              complaints: data.complaints,
+              offline: false,
+            };
           }
-        } catch {
-          if (!savedToFirestore) setIsOnline(false);
-        }
+        } catch {}
       }
 
       const cached = readCachedDb();
@@ -1333,95 +1468,64 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
           localStorage.setItem('alam_khan_permanent_db', JSON.stringify(nextDb));
         } catch {}
       }
-      if (savedToFirestore) {
-        return {
-          success: true,
-          complaint: localComplaint,
-          complaints: nextComplaints,
-          offline: false,
-        };
-      }
       updatePendingCount((c) => c + 1);
       return {
         success: true,
         complaint: localComplaint,
         complaints: nextComplaints,
-        offline: true,
+        offline: !navigator.onLine,
       };
     },
-    [adminPin, updatePendingCount]
+    [buildAdminHeaders, updatePendingCount]
   );
 
-  // 8. Admin Reply / Update Status on Complaint (Online + Offline + Firestore)
+  // Admin Reply / Update Status on Complaint -> Firestore primary
   const replyComplaint = useCallback(
     async (
       id: string,
       status: 'pending' | 'in_progress' | 'resolved',
-      adminReply?: string
+      adminReply?: string,
+      currentList?: ComplaintRecord[]
     ): Promise<{ success: boolean; complaints?: ComplaintRecord[]; offline?: boolean; error?: string }> => {
-      const activePin = adminPin || '';
       const nowIso = new Date().toISOString();
-
-      let savedToFirestore = false;
-      if (isFirebaseAdmin && navigator.onLine) {
-        const cached = readCachedDb();
-        const existing = cached?.complaints?.find((c) => c.id === id);
-        if (existing) {
-          try {
-            await saveComplaintToFirestore({
-              ...existing,
-              status,
-              adminReply: adminReply !== undefined ? adminReply : existing.adminReply,
-              repliedAt: adminReply ? nowIso : existing.repliedAt,
-              updatedAt: nowIso,
-            });
-            savedToFirestore = true;
-          } catch {}
-        }
-      }
-
-      if (expressAvailableRef.current !== false) {
-        try {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-          if (activePin) headers['x-admin-pin'] = activePin;
-          if (isFirebaseAdmin && auth.currentUser) {
-            try {
-              headers['x-firebase-id-token'] = await auth.currentUser.getIdToken();
-            } catch {}
-          }
-          const res = await fetch('/api/complaints/reply', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ id, status, adminReply, adminPin: activePin }),
-          });
-          if (isJsonResponse(res)) {
-            expressAvailableRef.current = true;
-            const data = await res.json();
-            if (res.ok && data.success) {
-              setIsOnline(true);
-              return { success: true, complaints: data.complaints, offline: false };
-            }
-            return { success: false, error: data.error || 'উত্তর সংরক্ষণ ব্যর্থ।' };
-          } else {
-            expressAvailableRef.current = false;
-          }
-        } catch {
-          if (!savedToFirestore) setIsOnline(false);
-        }
-      }
-
       const cached = readCachedDb();
-      const nextComplaints = (cached?.complaints || []).map((c) =>
-        c.id === id
-          ? {
-              ...c,
-              status,
-              adminReply: adminReply !== undefined ? adminReply : c.adminReply,
-              repliedAt: adminReply ? nowIso : c.repliedAt,
-              updatedAt: nowIso,
-            }
-          : c
-      );
+      const source = currentList || cached?.complaints || [];
+      const target = source.find((c) => c.id === id);
+      const updatedComplaint: ComplaintRecord | null = target
+        ? {
+            ...target,
+            status,
+            adminReply: adminReply !== undefined ? adminReply : target.adminReply,
+            repliedAt: adminReply ? nowIso : target.repliedAt,
+            updatedAt: nowIso,
+          }
+        : null;
+
+      if (updatedComplaint && isFirebaseAdmin && auth.currentUser) {
+        try {
+          await saveComplaintToFirestore(updatedComplaint);
+        } catch {}
+      }
+
+      if (expressAvailableRef.current === true && navigator.onLine) {
+        try {
+          const res = await fetchWithTimeout(
+            '/api/complaints/reply',
+            {
+              method: 'POST',
+              headers: buildAdminHeaders(true),
+              body: JSON.stringify({ id, status, adminReply, adminPin: adminPin || undefined }),
+            },
+            6000
+          );
+          if (isJsonResponse(res) && res.ok) {
+            const data = await res.json();
+            return { success: true, complaints: data.complaints, offline: false };
+          }
+        } catch {}
+      }
+
+      const nextComplaints = source.map((c) => (c.id === id && updatedComplaint ? updatedComplaint : c));
       if (cached) {
         try {
           const nextDb = { ...cached, complaints: nextComplaints };
@@ -1429,69 +1533,32 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
           localStorage.setItem('alam_khan_permanent_db', JSON.stringify(nextDb));
         } catch {}
       }
-      if (savedToFirestore) {
-        return { success: true, complaints: nextComplaints, offline: false };
-      }
-      updatePendingCount((c) => c + 1);
-      return { success: true, complaints: nextComplaints, offline: true };
+      return { success: true, complaints: nextComplaints, offline: !navigator.onLine };
     },
-    [adminPin, isFirebaseAdmin, updatePendingCount]
+    [adminPin, buildAdminHeaders, isFirebaseAdmin]
   );
 
-  // Helper to sync a newly submitted payment slip directly to Firestore AND Express
-  const recordPaymentInFirestore = useCallback(
+  // Record payment slip -> Firestore primary
+  const recordPayment = useCallback(
     async (payment: PaymentRecord) => {
-      if (auth.currentUser && navigator.onLine) {
+      if (auth.currentUser) {
         try {
           await savePaymentToFirestore(payment, auth.currentUser.uid);
         } catch {}
       }
-      if (expressAvailableRef.current !== false && navigator.onLine) {
+      if (expressAvailableRef.current === true && navigator.onLine) {
         try {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-          if (adminPin) headers['x-admin-pin'] = adminPin;
-          const tToken = localStorage.getItem(TENANT_TOKEN_STORAGE_KEY);
-          if (tToken) headers['x-tenant-token'] = tToken;
-          if (isFirebaseAdmin && auth.currentUser) {
-            headers['x-firebase-id-token'] = await auth.currentUser.getIdToken();
-          }
-          const res = await fetch('/api/payments', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ payment }),
-          });
-          if (!isJsonResponse(res)) {
-            expressAvailableRef.current = false;
-          }
+          const headers = buildAdminHeaders(true);
+          fetchWithTimeout(
+            '/api/payments',
+            { method: 'POST', headers, body: JSON.stringify({ payment }) },
+            6000
+          ).catch(() => {});
         } catch {}
       }
     },
-    [adminPin, isFirebaseAdmin]
+    [buildAdminHeaders]
   );
-
-  const removeBillFromFirestore = useCallback(
-    async (billId: string) => {
-      if (isFirebaseAdmin && navigator.onLine) {
-        await deleteBillFromFirestore(billId).catch(() => {});
-      }
-    },
-    [isFirebaseAdmin]
-  );
-
-  const removeSharedFromFirestore = useCallback(
-    async (sharedId: string) => {
-      if (isFirebaseAdmin && navigator.onLine) {
-        await deleteSharedMeterFromFirestore(sharedId).catch(() => {});
-      }
-    },
-    [isFirebaseAdmin]
-  );
-
-  const clearFirestoreTransactions = useCallback(async () => {
-    if (isFirebaseAdmin && navigator.onLine) {
-      await clearAllFirestoreTransactionalDocs().catch(() => {});
-    }
-  }, [isFirebaseAdmin]);
 
   return {
     authSession,
@@ -1502,27 +1569,26 @@ export function useCloudSync(onRealtimeUpdate?: (remoteDb: AppDatabase) => void)
     isOnline,
     lastUpdated,
     syncError,
-    firebaseUser,
-    firebaseAuthReady,
-    isFirebaseAdmin,
-    firebaseTenantProfile,
-    firebaseConnected,
-    firebaseQuotaError,
     pendingSyncCount,
-    loginAdminWithGoogle,
-    loginTenantWithGoogle,
+    firebaseAuthReady,
+    firebaseUser,
+    isFirebaseAdmin,
+    firebaseConnected,
+    cloudPinConfig,
+    tenantCloudProfile,
+    connectAdminGoogle,
+    setupAdminPin,
     loginAdmin,
     logoutAdmin,
+    disconnectCloudAccount,
     loginTenant,
     loginUser,
     approveTenantLogin,
     submitComplaint,
     replyComplaint,
-    recordPaymentInFirestore,
-    removeBillFromFirestore,
-    removeSharedFromFirestore,
-    clearFirestoreTransactions,
+    recordPayment,
     syncPendingNow,
+    runLegacyMigrationToFirestore,
     logoutUser,
     logoutAll,
     verifyPin,

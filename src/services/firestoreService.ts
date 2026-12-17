@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   setDoc,
   deleteDoc,
@@ -9,6 +10,7 @@ import {
   query,
   where,
   orderBy,
+  limit,
   writeBatch,
   Unsubscribe,
 } from 'firebase/firestore';
@@ -19,7 +21,9 @@ import {
   ADMIN_GOOGLE_EMAIL,
   BUILDING_DOC_ID,
   OperationType,
+  FirestoreErrorInfo,
   handleFirestoreError,
+  logFirestoreError,
 } from '../firebase';
 import {
   AppDatabase,
@@ -54,6 +58,17 @@ export interface CloudBackupMetadata {
   sharedCount: number;
   snapshot: AppDatabase;
 }
+
+export interface AdminPinConfigDoc {
+  id: string;
+  pinSalt: string;
+  pinHash: string;
+  algorithm: 'salted-sha256' | 'pbkdf2-sha256';
+  updatedAt: string;
+  updatedByUid: string;
+}
+
+const ADMIN_PIN_CONFIG_DOC_ID = 'pinLock';
 
 function clampStr(val: unknown, maxLen: number): string {
   return String(val ?? '').trim().slice(0, maxLen);
@@ -92,19 +107,19 @@ function safeIso(val?: unknown): string {
 export function sanitizeBuildingPayload(settings: BuildingSettings) {
   return {
     id: BUILDING_DOC_ID,
-    buildingName: clampStr(settings.buildingName || DEFAULT_SETTINGS.buildingName, 120),
+    buildingName: clampStr(settings.buildingName || DEFAULT_SETTINGS.buildingName, 120) || 'আলম খান বিল্ডিং',
     buildingAddress: clampStr(settings.buildingAddress || DEFAULT_SETTINGS.buildingAddress, 200),
-    landlordName: clampStr(settings.landlordName || 'হৃদয়', 80),
+    landlordName: clampStr(settings.landlordName || 'হৃদয়', 80) || 'হৃদয়',
     landlordTitle: clampStr(
       settings.landlordTitle && !settings.landlordTitle.includes('পরিচালক')
         ? settings.landlordTitle
         : 'কর্তৃপক্ষ',
       60
     ),
-    landlordPhone: clampStr(settings.landlordPhone || DEFAULT_SETTINGS.landlordPhone, 60),
+    landlordPhone: clampStr(settings.landlordPhone || DEFAULT_SETTINGS.landlordPhone, 60) || DEFAULT_SETTINGS.landlordPhone,
     bkashNumber: clampStr(settings.bkashNumber || '', 40),
     nagadNumber: clampStr(settings.nagadNumber || '', 40),
-    defaultUnitRate: safeNum(settings.defaultUnitRate ?? 12, 0),
+    defaultUnitRate: Math.min(1000, safeNum(settings.defaultUnitRate ?? 12, 0)),
     useBengaliDigits: Boolean(settings.useBengaliDigits ?? true),
     ownerEmail: ADMIN_GOOGLE_EMAIL,
     updatedAt: new Date().toISOString(),
@@ -266,34 +281,254 @@ export function sanitizeLoginApprovalPayload(
   return payload;
 }
 
-export async function verifyAdminAccount(user: User | null): Promise<boolean> {
-  if (!user || !user.emailVerified) return false;
-  if (user.email === ADMIN_GOOGLE_EMAIL) {
-    // Ensure bootstrapped admin record exists in /admins/{uid}
-    const adminPath = `admins/${user.uid}`;
-    try {
-      const snap = await getDoc(doc(db, 'admins', user.uid));
-      if (!snap.exists()) {
-        await setDoc(doc(db, 'admins', user.uid), {
-          uid: clampStr(user.uid, 128),
-          email: clampStr(user.email, 120),
-          name: clampStr(user.displayName || 'হৃদয়', 80),
-          role: 'admin',
-          createdAt: new Date().toISOString(),
-        });
+// --- Salted PIN Cryptographic Helpers (Zero hardcoded PINs) ---
+function sha256FallbackHex(input: string): string {
+  const utf8 = new TextEncoder().encode(input);
+  const words: number[] = [];
+  for (let i = 0; i < utf8.length; i++) {
+    words[i >> 2] |= utf8[i] << ((3 - (i & 3)) * 8);
+  }
+  const bitLen = utf8.length * 8;
+  words[bitLen >> 5] |= 0x80 << (24 - (bitLen & 31));
+  words[(((bitLen + 64) >> 9) << 4) + 15] = bitLen;
+
+  const K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  let H0 = 0x6a09e667, H1 = 0xbb67ae85, H2 = 0x3c6ef372, H3 = 0xa54ff53a;
+  let H4 = 0x510e527f, H5 = 0x9b05688c, H6 = 0x1f83d9ab, H7 = 0x5be0cd19;
+  const rotr = (n: number, x: number) => (x >>> n) | (x << (32 - n));
+  const W = new Array<number>(64);
+
+  for (let i = 0; i < words.length; i += 16) {
+    let a = H0, b = H1, c = H2, d = H3, e = H4, f = H5, g = H6, h = H7;
+    for (let t = 0; t < 64; t++) {
+      if (t < 16) {
+        W[t] = words[i + t] || 0;
+      } else {
+        const s0 = rotr(7, W[t - 15]) ^ rotr(18, W[t - 15]) ^ (W[t - 15] >>> 3);
+        const s1 = rotr(17, W[t - 2]) ^ rotr(19, W[t - 2]) ^ (W[t - 2] >>> 10);
+        W[t] = (W[t - 16] + s0 + W[t - 7] + s1) | 0;
       }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, adminPath);
+      const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[t] + W[t]) | 0;
+      const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + temp1) | 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) | 0;
     }
-    return true;
+    H0 = (H0 + a) | 0; H1 = (H1 + b) | 0; H2 = (H2 + c) | 0; H3 = (H3 + d) | 0;
+    H4 = (H4 + e) | 0; H5 = (H5 + f) | 0; H6 = (H6 + g) | 0; H7 = (H7 + h) | 0;
+  }
+  return [H0, H1, H2, H3, H4, H5, H6, H7]
+    .map((v) => (v >>> 0).toString(16).padStart(8, '0'))
+    .join('');
+}
+
+function generateHexSalt(byteLen = 16): string {
+  const bytes = new Uint8Array(byteLen);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < byteLen; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function computePinHash(
+  pin: string,
+  salt: string,
+  algorithm: 'salted-sha256' | 'pbkdf2-sha256' = 'pbkdf2-sha256'
+): Promise<{ hash: string; algorithm: 'salted-sha256' | 'pbkdf2-sha256' }> {
+  const cleanPin = String(pin || '').trim();
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    try {
+      const enc = new TextEncoder();
+      if (algorithm === 'pbkdf2-sha256') {
+        const keyMaterial = await crypto.subtle.importKey(
+          'raw',
+          enc.encode(cleanPin),
+          'PBKDF2',
+          false,
+          ['deriveBits']
+        );
+        const derived = await crypto.subtle.deriveBits(
+          {
+            name: 'PBKDF2',
+            salt: enc.encode(salt),
+            iterations: 100000,
+            hash: 'SHA-256',
+          },
+          keyMaterial,
+          256
+        );
+        const hash = Array.from(new Uint8Array(derived))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+        return { hash, algorithm: 'pbkdf2-sha256' };
+      }
+      const digest = await crypto.subtle.digest('SHA-256', enc.encode(`${salt}:${cleanPin}`));
+      const hash = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return { hash, algorithm: 'salted-sha256' };
+    } catch {}
+  }
+  return { hash: sha256FallbackHex(`${salt}:${cleanPin}`), algorithm: 'salted-sha256' };
+}
+
+export async function createSaltedPinConfig(pin: string, updatedByUid: string): Promise<AdminPinConfigDoc> {
+  const pinSalt = generateHexSalt(16);
+  const { hash, algorithm } = await computePinHash(pin, pinSalt, 'pbkdf2-sha256');
+  return {
+    id: ADMIN_PIN_CONFIG_DOC_ID,
+    pinSalt,
+    pinHash: hash,
+    algorithm,
+    updatedAt: new Date().toISOString(),
+    updatedByUid: clampStr(updatedByUid, 128),
+  };
+}
+
+export async function verifyPinAgainstConfig(pin: string, config: AdminPinConfigDoc): Promise<boolean> {
+  if (!config?.pinSalt || !config?.pinHash) return false;
+  const { hash } = await computePinHash(pin, config.pinSalt, config.algorithm || 'salted-sha256');
+  return hash === config.pinHash;
+}
+
+export async function fetchAdminPinConfigFromFirestore(): Promise<AdminPinConfigDoc | null> {
+  const path = `adminConfig/${ADMIN_PIN_CONFIG_DOC_ID}`;
+  try {
+    const snap = await getDoc(doc(db, 'adminConfig', ADMIN_PIN_CONFIG_DOC_ID));
+    if (!snap.exists()) return null;
+    return snap.data() as AdminPinConfigDoc;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveAdminPinConfigToFirestore(
+  pin: string,
+  updatedByUid: string
+): Promise<AdminPinConfigDoc> {
+  const path = `adminConfig/${ADMIN_PIN_CONFIG_DOC_ID}`;
+  const payload = await createSaltedPinConfig(pin, updatedByUid);
+  try {
+    await setDoc(doc(db, 'adminConfig', ADMIN_PIN_CONFIG_DOC_ID), payload);
+    return payload;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+const adminVerifyInFlight = new Map<string, Promise<boolean>>();
+
+export async function verifyAdminAccount(user: User | null): Promise<boolean> {
+  if (!user) return false;
+  const userEmail = (user.email || '').trim().toLowerCase();
+  const isGoogleProvider = user.providerData?.some((p) => p.providerId === 'google.com');
+  if (!user.emailVerified && !isGoogleProvider) return false;
+
+  // Strictly permit only the authorized Admin Google account
+  if (userEmail !== ADMIN_GOOGLE_EMAIL.toLowerCase()) {
+    return false;
   }
 
-  const adminPath = `admins/${user.uid}`;
+  const existingPromise = adminVerifyInFlight.get(user.uid);
+  if (existingPromise) return existingPromise;
+
+  const job = (async (): Promise<boolean> => {
+    const adminPath = `admins/${user.uid}`;
+    try {
+      // Ensure Firebase ID token (with email_verified + email claims) is minted before Firestore RPCs
+      await user.getIdToken();
+
+      const adminRef = doc(db, 'admins', user.uid);
+      let existingData: Record<string, unknown> | null = null;
+      const readAdminDoc = async () => {
+        try {
+          return await getDocFromServer(adminRef);
+        } catch (serverErr: unknown) {
+          const msg = serverErr instanceof Error ? serverErr.message.toLowerCase() : String(serverErr).toLowerCase();
+          if (msg.includes('permission') || msg.includes('insufficient')) {
+            throw serverErr;
+          }
+          return await getDoc(adminRef);
+        }
+      };
+
+      try {
+        const snap = await readAdminDoc();
+        existingData = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+      } catch (readErr: unknown) {
+        const readMsg = readErr instanceof Error ? readErr.message.toLowerCase() : String(readErr).toLowerCase();
+        if (readMsg.includes('permission') || readMsg.includes('insufficient')) {
+          await user.getIdToken(true);
+          const retrySnap = await readAdminDoc();
+          existingData = retrySnap.exists() ? (retrySnap.data() as Record<string, unknown>) : null;
+        }
+      }
+
+      const nextName =
+        clampStr(user.displayName || (existingData?.name as string) || 'হৃদয়', 80) || 'হৃদয়';
+      const nextCreatedAt =
+        typeof existingData?.createdAt === 'string' && existingData.createdAt.trim().length > 0
+          ? clampStr(existingData.createdAt, 40)
+          : new Date().toISOString();
+
+      const needsWrite =
+        !existingData ||
+        existingData.uid !== user.uid ||
+        String(existingData.email || '').toLowerCase() !== userEmail ||
+        existingData.role !== 'admin' ||
+        existingData.name !== nextName ||
+        !existingData.createdAt;
+
+      if (needsWrite) {
+        const adminPayload = {
+          uid: clampStr(user.uid, 128),
+          email: clampStr(userEmail, 120),
+          name: nextName,
+          role: 'admin' as const,
+          createdAt: nextCreatedAt,
+        };
+        try {
+          await setDoc(adminRef, adminPayload);
+        } catch (writeErr: unknown) {
+          const writeMsg =
+            writeErr instanceof Error ? writeErr.message.toLowerCase() : String(writeErr).toLowerCase();
+          if (writeMsg.includes('permission') || writeMsg.includes('insufficient')) {
+            await user.getIdToken(true);
+            await setDoc(adminRef, adminPayload);
+          } else {
+            throw writeErr;
+          }
+        }
+      }
+    } catch (error) {
+      logFirestoreError(error, OperationType.WRITE, adminPath);
+    }
+    return true;
+  })();
+
+  adminVerifyInFlight.set(user.uid, job);
   try {
-    const snap = await getDoc(doc(db, 'admins', user.uid));
-    return snap.exists() && snap.data()?.role === 'admin';
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, adminPath);
+    return await job;
+  } finally {
+    adminVerifyInFlight.delete(user.uid);
   }
 }
 
@@ -317,6 +552,7 @@ export async function registerOrRequestTenantAccess(
   const cleanRoomNo = safeInt(roomNo, 1, 35, 1);
   const nowIso = new Date().toISOString();
   const profilePath = `tenantUsers/${user.uid}`;
+  const approvalId = safeId(`approval-${user.uid}`, `approval-room-${cleanRoomNo}`);
 
   let existing: TenantUserProfile | null = null;
   try {
@@ -329,8 +565,10 @@ export async function registerOrRequestTenantAccess(
   }
 
   if (existing) {
+    const isStillPending = !existing.approved && existing.status === 'pending';
     const nextProfile: TenantUserProfile = {
       ...existing,
+      roomNo: isStillPending ? cleanRoomNo : existing.roomNo,
       displayName: clampStr(displayName || existing.displayName || user.displayName || `রুম ${cleanRoomNo}`, 120),
       phone: clampStr(phone || existing.phone || '', 40),
       updatedAt: nowIso,
@@ -340,12 +578,34 @@ export async function registerOrRequestTenantAccess(
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, profilePath);
     }
+
+    if (isStillPending) {
+      try {
+        await setDoc(
+          doc(db, 'loginApprovals', approvalId),
+          sanitizeLoginApprovalPayload(
+            {
+              id: approvalId,
+              roomNo: nextProfile.roomNo,
+              tenantName: nextProfile.displayName,
+              phone: nextProfile.phone || '',
+              status: 'pending',
+              requestedAt: existing.updatedAt || nowIso,
+              updatedAt: nowIso,
+            },
+            { tenantUid: user.uid, email: nextProfile.email }
+          )
+        );
+      } catch {
+        // Ignore if approval doc was already modified
+      }
+    }
     return nextProfile;
   }
 
   const newProfile: TenantUserProfile = {
     uid: clampStr(user.uid, 128),
-    email: clampStr(user.email || '', 120),
+    email: clampStr((user.email || '').toLowerCase(), 120),
     displayName: clampStr(displayName || user.displayName || `রুম ${cleanRoomNo} ভাড়াটিয়া`, 120),
     roomNo: cleanRoomNo,
     phone: clampStr(phone || '', 40),
@@ -360,8 +620,6 @@ export async function registerOrRequestTenantAccess(
     handleFirestoreError(error, OperationType.CREATE, profilePath);
   }
 
-  const approvalId = `approval-room-${cleanRoomNo}`;
-  const approvalPath = `loginApprovals/${approvalId}`;
   try {
     await setDoc(
       doc(db, 'loginApprovals', approvalId),
@@ -379,76 +637,81 @@ export async function registerOrRequestTenantAccess(
       )
     );
   } catch {
-    // Approval request document may already exist from another attempt or admin pre-approval;
-    // ignore secondary approval upsert failure if profile creation succeeded.
+    // Ignore secondary approval error if doc already exists under same UID with non-pending status
   }
 
   return newProfile;
 }
 
 export async function fetchAllFirestoreDatabaseForAdmin(): Promise<AppDatabase | null> {
-  try {
-    const [buildingSnap, roomsSnap, sharedSnap, billsSnap, paymentsSnap, complaintsSnap, approvalsSnap] =
-      await Promise.all([
-        getDoc(doc(db, 'buildings', BUILDING_DOC_ID)),
-        getDocs(collection(db, 'rooms')),
-        getDocs(collection(db, 'sharedMeters')),
-        getDocs(collection(db, 'bills')),
-        getDocs(collection(db, 'payments')),
-        getDocs(collection(db, 'complaints')),
-        getDocs(collection(db, 'loginApprovals')),
-      ]);
+  const safeRead = async <T>(op: OperationType, path: string, fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (error) {
+      handleFirestoreError(error, op, path);
+    }
+  };
 
-    const hasAnyDocs =
-      buildingSnap.exists() ||
-      !roomsSnap.empty ||
-      !billsSnap.empty ||
-      !sharedSnap.empty;
+  const [buildingSnap, roomsSnap, sharedSnap, billsSnap, paymentsSnap, complaintsSnap, approvalsSnap] =
+    await Promise.all([
+      safeRead(OperationType.GET, `buildings/${BUILDING_DOC_ID}`, () =>
+        getDoc(doc(db, 'buildings', BUILDING_DOC_ID))
+      ),
+      safeRead(OperationType.LIST, 'rooms', () => getDocs(collection(db, 'rooms'))),
+      safeRead(OperationType.LIST, 'sharedMeters', () => getDocs(collection(db, 'sharedMeters'))),
+      safeRead(OperationType.LIST, 'bills', () => getDocs(collection(db, 'bills'))),
+      safeRead(OperationType.LIST, 'payments', () => getDocs(collection(db, 'payments'))),
+      safeRead(OperationType.LIST, 'complaints', () => getDocs(collection(db, 'complaints'))),
+      safeRead(OperationType.LIST, 'loginApprovals', () => getDocs(collection(db, 'loginApprovals'))),
+    ]);
 
-    if (!hasAnyDocs) return null;
+  const hasAnyDocs =
+    buildingSnap.exists() ||
+    !roomsSnap.empty ||
+    !billsSnap.empty ||
+    !sharedSnap.empty;
 
-    const baseRooms = getFresh35Rooms();
-    const roomByNo = new Map<number, Room>();
-    roomsSnap.forEach((d) => {
-      const r = d.data() as Room;
-      roomByNo.set(Number(r.no), r);
-    });
+  if (!hasAnyDocs) return null;
 
-    const rooms: Room[] = baseRooms.map((base) => {
-      const remoteRoom = roomByNo.get(base.no);
-      return remoteRoom
-        ? {
-            id: `room-${base.no}`,
-            no: base.no,
-            floor: Number(remoteRoom.floor) || ROOM_FLOOR_MAP[base.no] || 2,
-            name: remoteRoom.name || '',
-            phone: remoteRoom.phone || '',
-            rent: Number(remoteRoom.rent) || 0,
-            rate: Number(remoteRoom.rate ?? 12),
-            isOccupied: Boolean(remoteRoom.isOccupied),
-            notes: remoteRoom.notes || '',
-          }
-        : base;
-    });
+  const baseRooms = getFresh35Rooms();
+  const roomByNo = new Map<number, Room>();
+  roomsSnap.forEach((d) => {
+    const r = d.data() as Room;
+    roomByNo.set(Number(r.no), r);
+  });
 
-    const buildingData = buildingSnap.exists() ? (buildingSnap.data() as BuildingSettings) : DEFAULT_SETTINGS;
+  const rooms: Room[] = baseRooms.map((base) => {
+    const remoteRoom = roomByNo.get(base.no);
+    return remoteRoom
+      ? {
+          id: `room-${base.no}`,
+          no: base.no,
+          floor: Number(remoteRoom.floor) || ROOM_FLOOR_MAP[base.no] || 2,
+          name: remoteRoom.name || '',
+          phone: remoteRoom.phone || '',
+          rent: Number(remoteRoom.rent) || 0,
+          rate: Number(remoteRoom.rate ?? 12),
+          isOccupied: Boolean(remoteRoom.isOccupied),
+          notes: remoteRoom.notes || '',
+        }
+      : base;
+  });
 
-    return {
-      rooms,
-      shared: sharedSnap.docs.map((d) => d.data() as JointMeterRecord),
-      bills: billsSnap.docs.map((d) => d.data() as BillRecord),
-      payments: paymentsSnap.docs.map((d) => d.data() as PaymentRecord),
-      complaints: complaintsSnap.docs.map((d) => d.data() as ComplaintRecord),
-      loginApprovals: approvalsSnap.docs.map((d) => d.data() as TenantLoginApproval),
-      settings: {
-        ...DEFAULT_SETTINGS,
-        ...buildingData,
-      },
-      lastUpdated: (buildingSnap.data()?.updatedAt as string) || new Date().toISOString(),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, 'rooms');
-  }
+  const buildingData = buildingSnap.exists() ? (buildingSnap.data() as BuildingSettings) : DEFAULT_SETTINGS;
+
+  return {
+    rooms,
+    shared: sharedSnap.docs.map((d) => d.data() as JointMeterRecord),
+    bills: billsSnap.docs.map((d) => d.data() as BillRecord),
+    payments: paymentsSnap.docs.map((d) => d.data() as PaymentRecord),
+    complaints: complaintsSnap.docs.map((d) => d.data() as ComplaintRecord),
+    loginApprovals: approvalsSnap.docs.map((d) => d.data() as TenantLoginApproval),
+    settings: {
+      ...DEFAULT_SETTINGS,
+      ...buildingData,
+    },
+    lastUpdated: (buildingSnap.data()?.updatedAt as string) || new Date().toISOString(),
+  };
 }
 
 export async function syncFullDatabaseToFirestore(database: AppDatabase): Promise<void> {
@@ -542,9 +805,268 @@ export async function syncFullDatabaseToFirestore(database: AppDatabase): Promis
     try {
       await batch.commit();
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `${chunk[0]?.refPath[0]}/${chunk[0]?.refPath[1]}`);
+      const cols = Array.from(new Set(chunk.map((op) => op.refPath[0]))).join(',');
+      handleFirestoreError(error, OperationType.WRITE, cols || 'batch');
     }
   }
+}
+
+// --- Granular, Quota-Efficient Firestore Writes ---
+async function resolveTenantUidForRoom(roomNo: number): Promise<string | undefined> {
+  try {
+    const q = query(
+      collection(db, 'tenantUsers'),
+      where('roomNo', '==', safeInt(roomNo, 1, 35, 1)),
+      limit(5)
+    );
+    const snap = await getDocs(q);
+    for (const d of snap.docs) {
+      const tu = d.data() as TenantUserProfile;
+      if (tu.approved) return tu.uid;
+    }
+  } catch {
+    // Fall back gracefully if query fails
+  }
+  return undefined;
+}
+
+export async function saveBuildingSettingsToFirestore(settings: BuildingSettings): Promise<void> {
+  if (!auth.currentUser) return;
+  const path = `buildings/${BUILDING_DOC_ID}`;
+  try {
+    await setDoc(doc(db, 'buildings', BUILDING_DOC_ID), sanitizeBuildingPayload(settings));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveRoomToFirestore(room: Room): Promise<void> {
+  if (!auth.currentUser) return;
+  const no = safeInt(room.no, 1, 35, 1);
+  const tenantUid = await resolveTenantUidForRoom(no);
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'rooms', `room-${no}`), sanitizeRoomPayload(room, tenantUid));
+  batch.set(doc(db, 'roomDirectory', `room-${no}`), sanitizeRoomDirectoryPayload(room));
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `rooms/room-${no}`);
+  }
+}
+
+export async function saveRoomsBatchToFirestore(rooms: Room[]): Promise<void> {
+  if (!auth.currentUser || !rooms.length) return;
+  const roomTenantUidMap = new Map<number, string>();
+  try {
+    const tUsersSnap = await getDocs(collection(db, 'tenantUsers'));
+    tUsersSnap.forEach((d) => {
+      const tu = d.data() as TenantUserProfile;
+      if (tu.approved && tu.roomNo) {
+        roomTenantUidMap.set(Number(tu.roomNo), tu.uid);
+      }
+    });
+  } catch {}
+
+  const batch = writeBatch(db);
+  rooms.forEach((room) => {
+    const no = safeInt(room.no, 1, 35, 1);
+    const tenantUid = roomTenantUidMap.get(no);
+    batch.set(doc(db, 'rooms', `room-${no}`), sanitizeRoomPayload(room, tenantUid));
+    batch.set(doc(db, 'roomDirectory', `room-${no}`), sanitizeRoomDirectoryPayload(room));
+  });
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'rooms');
+  }
+}
+
+export async function saveSharedMeterToFirestore(record: JointMeterRecord): Promise<void> {
+  if (!auth.currentUser) return;
+  const clean = sanitizeSharedMeterPayload(record);
+  const path = `sharedMeters/${clean.id}`;
+  try {
+    await setDoc(doc(db, 'sharedMeters', clean.id), clean);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveBillToFirestore(bill: BillRecord): Promise<void> {
+  if (!auth.currentUser) return;
+  const tenantUid = await resolveTenantUidForRoom(bill.roomNo);
+  const clean = sanitizeBillPayload(bill, tenantUid);
+  const path = `bills/${String(clean.id)}`;
+  try {
+    await setDoc(doc(db, 'bills', String(clean.id)), clean);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveBillsBatchToFirestore(bills: BillRecord[]): Promise<void> {
+  if (!auth.currentUser || !bills.length) return;
+  const roomTenantUidMap = new Map<number, string>();
+  try {
+    const tUsersSnap = await getDocs(collection(db, 'tenantUsers'));
+    tUsersSnap.forEach((d) => {
+      const tu = d.data() as TenantUserProfile;
+      if (tu.approved && tu.roomNo) {
+        roomTenantUidMap.set(Number(tu.roomNo), tu.uid);
+      }
+    });
+  } catch {}
+
+  for (let i = 0; i < bills.length; i += 350) {
+    const chunk = bills.slice(i, i + 350);
+    const batch = writeBatch(db);
+    chunk.forEach((b) => {
+      const tenantUid = roomTenantUidMap.get(Number(b.roomNo));
+      const clean = sanitizeBillPayload(b, tenantUid);
+      batch.set(doc(db, 'bills', String(clean.id)), clean);
+    });
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'bills');
+    }
+  }
+}
+
+export interface LegacyMigrationResult {
+  migrated: boolean;
+  cloudDb: AppDatabase;
+  addedRooms: number;
+  addedBills: number;
+  addedShared: number;
+}
+
+export async function checkAndMigrateLegacyToFirestore(
+  legacyDb: AppDatabase | null
+): Promise<LegacyMigrationResult> {
+  const existingCloud = await fetchAllFirestoreDatabaseForAdmin();
+
+  const hasNonEmptyRoom = (r?: Room) =>
+    Boolean(r && ((r.name && r.name.trim() !== '') || (r.phone && r.phone.trim() !== '') || r.isOccupied || Number(r.rent) > 0));
+
+  // Case 1: Firestore is completely empty -> migrate legacyDb safely if it has any real records
+  if (!existingCloud) {
+    const legacyRoomsCount = (legacyDb?.rooms || []).filter(hasNonEmptyRoom).length;
+    const legacyBillsCount = (legacyDb?.bills || []).length;
+    const legacySharedCount = (legacyDb?.shared || []).length;
+    if (legacyDb && (legacyRoomsCount > 0 || legacyBillsCount > 0 || legacySharedCount > 0)) {
+      await syncFullDatabaseToFirestore(legacyDb);
+      return {
+        migrated: true,
+        cloudDb: legacyDb,
+        addedRooms: legacyRoomsCount,
+        addedBills: legacyBillsCount,
+        addedShared: legacySharedCount,
+      };
+    }
+    const baseDb: AppDatabase = legacyDb || {
+      rooms: getFresh35Rooms(),
+      shared: [],
+      bills: [],
+      payments: [],
+      loginApprovals: [],
+      complaints: [],
+      settings: DEFAULT_SETTINGS,
+      lastUpdated: new Date().toISOString(),
+    };
+    await syncFullDatabaseToFirestore(baseDb);
+    return {
+      migrated: false,
+      cloudDb: baseDb,
+      addedRooms: 0,
+      addedBills: 0,
+      addedShared: 0,
+    };
+  }
+
+  // Case 2: Both Firestore and legacy exist -> additively merge ONLY missing items into Firestore (never delete/overwrite populated cloud items)
+  if (!legacyDb) {
+    return {
+      migrated: false,
+      cloudDb: existingCloud,
+      addedRooms: 0,
+      addedBills: 0,
+      addedShared: 0,
+    };
+  }
+
+  let addedRooms = 0;
+  const mergedRooms = getFresh35Rooms().map((base) => {
+    const cRoom = existingCloud.rooms.find((r) => Number(r.no) === base.no) || base;
+    const lRoom = (legacyDb.rooms || []).find((r) => Number(r.no) === base.no);
+    if (!hasNonEmptyRoom(cRoom) && hasNonEmptyRoom(lRoom)) {
+      addedRooms += 1;
+      return { ...base, ...lRoom, floor: Number(lRoom?.floor) || ROOM_FLOOR_MAP[base.no] || 2 };
+    }
+    return cRoom;
+  });
+
+  const billMap = new Map<string, BillRecord>();
+  (existingCloud.bills || []).forEach((b) => billMap.set(b.id, b));
+  let addedBills = 0;
+  (legacyDb.bills || []).forEach((b) => {
+    if (!billMap.has(b.id)) {
+      billMap.set(b.id, b);
+      addedBills += 1;
+    }
+  });
+
+  const sharedMap = new Map<string, JointMeterRecord>();
+  (existingCloud.shared || []).forEach((s) => sharedMap.set(s.id, s));
+  let addedShared = 0;
+  (legacyDb.shared || []).forEach((s) => {
+    if (!sharedMap.has(s.id)) {
+      sharedMap.set(s.id, s);
+      addedShared += 1;
+    }
+  });
+
+  const paymentMap = new Map<string, PaymentRecord>();
+  (existingCloud.payments || []).forEach((p) => paymentMap.set(p.id, p));
+  (legacyDb.payments || []).forEach((p) => {
+    if (!paymentMap.has(p.id)) paymentMap.set(p.id, p);
+  });
+
+  const complaintMap = new Map<string, ComplaintRecord>();
+  (existingCloud.complaints || []).forEach((c) => complaintMap.set(c.id, c));
+  (legacyDb.complaints || []).forEach((c) => {
+    if (!complaintMap.has(c.id)) complaintMap.set(c.id, c);
+  });
+
+  const approvalMap = new Map<number, TenantLoginApproval>();
+  (existingCloud.loginApprovals || []).forEach((a) => approvalMap.set(Number(a.roomNo), a));
+  (legacyDb.loginApprovals || []).forEach((a) => {
+    if (!approvalMap.has(Number(a.roomNo))) approvalMap.set(Number(a.roomNo), a);
+  });
+
+  const mergedDb: AppDatabase = {
+    rooms: mergedRooms,
+    bills: Array.from(billMap.values()),
+    shared: Array.from(sharedMap.values()),
+    payments: Array.from(paymentMap.values()),
+    complaints: Array.from(complaintMap.values()),
+    loginApprovals: Array.from(approvalMap.values()),
+    settings: existingCloud.settings || legacyDb.settings || DEFAULT_SETTINGS,
+    lastUpdated: new Date().toISOString(),
+  };
+
+  const didAdd = addedRooms > 0 || addedBills > 0 || addedShared > 0;
+  if (didAdd) {
+    await syncFullDatabaseToFirestore(mergedDb);
+  }
+
+  return {
+    migrated: didAdd,
+    cloudDb: mergedDb,
+    addedRooms,
+    addedBills,
+    addedShared,
+  };
 }
 
 export async function updateTenantApprovalInFirestore(
@@ -594,7 +1116,8 @@ export async function updateTenantApprovalInFirestore(
     }
 
     if (approval.status === 'approved') {
-      const roomDocId = `room-${safeInt(approval.roomNo, 1, 35, 1)}`;
+      const cleanRoomNo = safeInt(approval.roomNo, 1, 35, 1);
+      const roomDocId = `room-${cleanRoomNo}`;
       try {
         const roomSnap = await getDoc(doc(db, 'rooms', roomDocId));
         if (roomSnap.exists()) {
@@ -603,6 +1126,38 @@ export async function updateTenantApprovalInFirestore(
             tenantUid: existingUid,
             updatedAt: new Date().toISOString(),
           });
+        }
+        // Backfill tenantUid onto existing bills, payments, and complaints for this room so tenant sees historical receipts
+        const [roomBillsSnap, roomPaymentsSnap, roomComplaintsSnap] = await Promise.all([
+          getDocs(query(collection(db, 'bills'), where('roomNo', '==', cleanRoomNo))),
+          getDocs(query(collection(db, 'payments'), where('roomNo', '==', cleanRoomNo))),
+          getDocs(query(collection(db, 'complaints'), where('roomNo', '==', cleanRoomNo))),
+        ]);
+        const backfillOps: Array<{ col: string; id: string; data: Record<string, unknown> }> = [];
+        roomBillsSnap.forEach((d) => {
+          const data = d.data() as BillRecord;
+          if ((data as unknown as { tenantUid?: string }).tenantUid !== existingUid) {
+            backfillOps.push({ col: 'bills', id: d.id, data: sanitizeBillPayload(data, existingUid) });
+          }
+        });
+        roomPaymentsSnap.forEach((d) => {
+          const data = d.data() as PaymentRecord;
+          if ((data as unknown as { tenantUid?: string }).tenantUid !== existingUid) {
+            backfillOps.push({ col: 'payments', id: d.id, data: sanitizePaymentPayload(data, existingUid) });
+          }
+        });
+        roomComplaintsSnap.forEach((d) => {
+          const data = d.data() as ComplaintRecord;
+          if ((data as unknown as { tenantUid?: string }).tenantUid !== existingUid) {
+            backfillOps.push({ col: 'complaints', id: d.id, data: sanitizeComplaintPayload(data, existingUid) });
+          }
+        });
+        for (let i = 0; i < backfillOps.length; i += 350) {
+          const batch = writeBatch(db);
+          backfillOps.slice(i, i + 350).forEach((op) => {
+            batch.set(doc(db, op.col, op.id), op.data);
+          });
+          await batch.commit();
         }
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomDocId}`);
@@ -678,7 +1233,9 @@ export async function clearAllFirestoreTransactionalDocs(): Promise<void> {
 }
 
 export function subscribeAdminFirestoreRealtime(
-  onUpdate: (partial: Partial<AppDatabase>) => void
+  onUpdate: (partial: Partial<AppDatabase>) => void,
+  onPinConfigUpdate?: (pinConfig: AdminPinConfigDoc | null) => void,
+  onError?: (errInfo: FirestoreErrorInfo) => void
 ): Unsubscribe {
   const state: {
     settings?: BuildingSettings;
@@ -692,6 +1249,11 @@ export function subscribeAdminFirestoreRealtime(
 
   const emit = () => {
     onUpdate({ ...state });
+  };
+
+  const reportErr = (error: unknown, op: OperationType, path: string) => {
+    const info = logFirestoreError(error, op, path);
+    onError?.(info);
   };
 
   const unsubs: Unsubscribe[] = [];
@@ -720,11 +1282,21 @@ export function subscribeAdminFirestoreRealtime(
           emit();
         }
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, `buildings/${BUILDING_DOC_ID}`);
-      }
+      (error) => reportErr(error, OperationType.GET, `buildings/${BUILDING_DOC_ID}`)
     )
   );
+
+  if (onPinConfigUpdate) {
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'adminConfig', ADMIN_PIN_CONFIG_DOC_ID),
+        (snap) => {
+          onPinConfigUpdate(snap.exists() ? (snap.data() as AdminPinConfigDoc) : null);
+        },
+        (error) => reportErr(error, OperationType.GET, `adminConfig/${ADMIN_PIN_CONFIG_DOC_ID}`)
+      )
+    );
+  }
 
   unsubs.push(
     onSnapshot(
@@ -741,9 +1313,7 @@ export function subscribeAdminFirestoreRealtime(
           emit();
         }
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'rooms');
-      }
+      (error) => reportErr(error, OperationType.LIST, 'rooms')
     )
   );
 
@@ -754,9 +1324,7 @@ export function subscribeAdminFirestoreRealtime(
         state.shared = snap.docs.map((d) => d.data() as JointMeterRecord);
         emit();
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'sharedMeters');
-      }
+      (error) => reportErr(error, OperationType.LIST, 'sharedMeters')
     )
   );
 
@@ -767,9 +1335,7 @@ export function subscribeAdminFirestoreRealtime(
         state.bills = snap.docs.map((d) => d.data() as BillRecord);
         emit();
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'bills');
-      }
+      (error) => reportErr(error, OperationType.LIST, 'bills')
     )
   );
 
@@ -780,9 +1346,7 @@ export function subscribeAdminFirestoreRealtime(
         state.payments = snap.docs.map((d) => d.data() as PaymentRecord);
         emit();
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'payments');
-      }
+      (error) => reportErr(error, OperationType.LIST, 'payments')
     )
   );
 
@@ -793,9 +1357,7 @@ export function subscribeAdminFirestoreRealtime(
         state.complaints = snap.docs.map((d) => d.data() as ComplaintRecord);
         emit();
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'complaints');
-      }
+      (error) => reportErr(error, OperationType.LIST, 'complaints')
     )
   );
 
@@ -806,9 +1368,7 @@ export function subscribeAdminFirestoreRealtime(
         state.loginApprovals = snap.docs.map((d) => d.data() as TenantLoginApproval);
         emit();
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'loginApprovals');
-      }
+      (error) => reportErr(error, OperationType.LIST, 'loginApprovals')
     )
   );
 
@@ -820,41 +1380,51 @@ export function subscribeAdminFirestoreRealtime(
 export function subscribeTenantFirestoreRealtime(
   uid: string,
   roomNo: number,
-  onUpdate: (partial: Partial<AppDatabase>) => void
+  onUpdate: (partial: Partial<AppDatabase>) => void,
+  onError?: (errInfo: FirestoreErrorInfo) => void
 ): Unsubscribe {
   const unsubs: Unsubscribe[] = [];
   const cleanRoomNo = safeInt(roomNo, 1, 35, 1);
   let currentRooms: Room[] = getFresh35Rooms();
   let ownRoomSnapshotData: Room | null = null;
 
-  // Load de-identified neighbor display names in one fast query (no phone/rent PII)
-  getDocs(collection(db, 'roomDirectory'))
-    .then((snap) => {
-      if (snap.empty) return;
-      const dirMap = new Map<number, { displayName?: string; isOccupied?: boolean }>();
-      snap.forEach((d) => {
-        const data = d.data();
-        dirMap.set(Number(data.no), data);
-      });
-      currentRooms = getFresh35Rooms().map((base) => {
-        if (ownRoomSnapshotData && base.no === cleanRoomNo) {
-          return ownRoomSnapshotData;
-        }
-        const entry = dirMap.get(base.no);
-        if (entry) {
-          return {
-            ...base,
-            name: entry.displayName || '',
-            isOccupied: Boolean(entry.isOccupied),
-          };
-        }
-        return base;
-      });
-      onUpdate({ rooms: [...currentRooms] });
-    })
-    .catch(() => {
-      // Directory entries may not have been seeded yet; fail silently in tenant view
-    });
+  const reportErr = (error: unknown, op: OperationType, path: string) => {
+    const info = logFirestoreError(error, op, path);
+    onError?.(info);
+  };
+
+  // Real-time de-identified neighbor directory (name & occupancy only, zero PII)
+  unsubs.push(
+    onSnapshot(
+      collection(db, 'roomDirectory'),
+      (snap) => {
+        if (snap.empty) return;
+        const dirMap = new Map<number, { displayName?: string; isOccupied?: boolean }>();
+        snap.forEach((d) => {
+          const data = d.data();
+          dirMap.set(Number(data.no), data);
+        });
+        currentRooms = getFresh35Rooms().map((base) => {
+          if (ownRoomSnapshotData && base.no === cleanRoomNo) {
+            return ownRoomSnapshotData;
+          }
+          const entry = dirMap.get(base.no);
+          if (entry) {
+            return {
+              ...base,
+              name: entry.displayName || '',
+              isOccupied: Boolean(entry.isOccupied),
+            };
+          }
+          return base;
+        });
+        onUpdate({ rooms: [...currentRooms] });
+      },
+      () => {
+        // Directory may not be seeded yet; ignore safely
+      }
+    )
+  );
 
   unsubs.push(
     onSnapshot(
@@ -881,9 +1451,7 @@ export function subscribeTenantFirestoreRealtime(
           });
         }
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, `buildings/${BUILDING_DOC_ID}`);
-      }
+      (error) => reportErr(error, OperationType.GET, `buildings/${BUILDING_DOC_ID}`)
     )
   );
 
@@ -899,9 +1467,18 @@ export function subscribeTenantFirestoreRealtime(
           onUpdate({ rooms: [...currentRooms] });
         }
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, `rooms/room-${cleanRoomNo}`);
-      }
+      (error) => reportErr(error, OperationType.GET, `rooms/room-${cleanRoomNo}`)
+    )
+  );
+
+  // Live dining sub-meter readings (non-PII, needed for tenant receipt calculation breakdown)
+  unsubs.push(
+    onSnapshot(
+      collection(db, 'sharedMeters'),
+      (snap) => {
+        onUpdate({ shared: snap.docs.map((d) => d.data() as JointMeterRecord) });
+      },
+      (error) => reportErr(error, OperationType.LIST, 'sharedMeters')
     )
   );
 
@@ -911,9 +1488,7 @@ export function subscribeTenantFirestoreRealtime(
       (snap) => {
         onUpdate({ bills: snap.docs.map((d) => d.data() as BillRecord) });
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'bills');
-      }
+      (error) => reportErr(error, OperationType.LIST, 'bills')
     )
   );
 
@@ -923,9 +1498,7 @@ export function subscribeTenantFirestoreRealtime(
       (snap) => {
         onUpdate({ payments: snap.docs.map((d) => d.data() as PaymentRecord) });
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'payments');
-      }
+      (error) => reportErr(error, OperationType.LIST, 'payments')
     )
   );
 
@@ -935,9 +1508,7 @@ export function subscribeTenantFirestoreRealtime(
       (snap) => {
         onUpdate({ complaints: snap.docs.map((d) => d.data() as ComplaintRecord) });
       },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'complaints');
-      }
+      (error) => reportErr(error, OperationType.LIST, 'complaints')
     )
   );
 

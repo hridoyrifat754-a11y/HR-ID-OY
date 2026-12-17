@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { User as FirebaseUser } from 'firebase/auth';
 import {
   ShieldCheck,
   User,
@@ -19,6 +20,7 @@ import {
   WifiOff,
   Sparkles,
   Headphones,
+  Cloud,
 } from 'lucide-react';
 import { AuthSession, Room, TenantLoginApproval } from '../types';
 import {
@@ -29,8 +31,7 @@ import {
   formatNum,
   APP_LOGO,
 } from '../constants';
-import { TenantLoginResult } from '../hooks/useCloudSync';
-import { ADMIN_GOOGLE_EMAIL } from '../firebase';
+import { AdminLoginResult, TenantLoginResult } from '../hooks/useCloudSync';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -39,15 +40,18 @@ interface AuthModalProps {
   rooms: Room[];
   loginApprovals: TenantLoginApproval[];
   isOnline: boolean;
+  firebaseUser?: FirebaseUser | null;
   isFirebaseAdmin?: boolean;
-  firebaseUserEmail?: string | null;
-  loginAdminWithGoogle?: () => Promise<{ success: boolean; error?: string; email?: string }>;
-  loginTenantWithGoogle?: (
-    roomNo: number,
-    phone?: string,
-    tenantName?: string
-  ) => Promise<TenantLoginResult>;
-  loginAdmin: (pin: string) => Promise<{ success: boolean; error?: string; offline?: boolean }>;
+  firebaseConnected?: boolean;
+  hasCloudPinConfigured?: boolean | null;
+  onConnectAdminGoogle?: () => Promise<{
+    success: boolean;
+    error?: string;
+    needsPinSetup?: boolean;
+  }>;
+  onSetupAdminPin?: (newPin: string) => Promise<AdminLoginResult>;
+  onDisconnectCloud?: () => Promise<void>;
+  loginAdmin: (pin: string) => Promise<AdminLoginResult>;
   logoutAdmin: () => void;
   loginTenant: (
     roomNo: number,
@@ -63,7 +67,8 @@ interface AuthModalProps {
     roomNo: number,
     status: 'approved' | 'rejected' | 'pending',
     tenantName?: string,
-    phone?: string
+    phone?: string,
+    approvalId?: string
   ) => Promise<void>;
   onUpdateApprovalsLocal?: (approvals: TenantLoginApproval[]) => void;
   initialTab?: 'admin' | 'user' | 'approvals';
@@ -78,10 +83,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   rooms,
   loginApprovals,
   isOnline,
+  firebaseUser,
   isFirebaseAdmin = false,
-  firebaseUserEmail,
-  loginAdminWithGoogle,
-  loginTenantWithGoogle,
+  firebaseConnected = false,
+  hasCloudPinConfigured,
+  onConnectAdminGoogle,
+  onSetupAdminPin,
+  onDisconnectCloud,
   loginAdmin,
   logoutAdmin,
   loginTenant,
@@ -98,6 +106,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   // Admin form
   const [adminPin, setAdminPin] = useState('');
+  const [showGoogleConnectPrompt, setShowGoogleConnectPrompt] = useState(false);
+  const [showPinSetupMode, setShowPinSetupMode] = useState(false);
+  const [setupPin, setSetupPin] = useState('');
+  const [setupPinConfirm, setSetupPinConfirm] = useState('');
 
   // Tenant/User form
   const [userLoginType, setUserLoginType] = useState<'tenant' | 'general'>('tenant');
@@ -130,8 +142,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('');
       setPendingState(null);
       setWelcomeSuccess(null);
+      setShowGoogleConnectPrompt(false);
+      setShowPinSetupMode(false);
+      setSetupPin('');
+      setSetupPinConfirm('');
     }
   }, [isOpen, initialTab]);
+
+  // Auto-unlock tenant screen immediately when Admin approves from another phone in real time
+  useEffect(() => {
+    if (
+      isOpen &&
+      pendingState &&
+      authSession.isLoggedIn &&
+      authSession.role === 'tenant' &&
+      authSession.roomNo
+    ) {
+      const displayName = authSession.name || `রুম ${authSession.roomNo} ভাড়াটিয়া`;
+      setPendingState(null);
+      setWelcomeSuccess({
+        name: displayName,
+        subtitle: `রুম নম্বর ${formatNum(authSession.roomNo, true)} (${
+          FLOOR_NAMES_BN[ROOM_FLOOR_MAP[authSession.roomNo] || 2]
+        }) — এডমিন অনুমোদিত`,
+        offline: false,
+      });
+      onSuccessToast?.(`ওয়েলকাম ${displayName}! এডমিন অনুমতি দিয়েছেন।`);
+    }
+  }, [isOpen, pendingState, authSession, onSuccessToast]);
 
   if (!isOpen) return null;
 
@@ -147,23 +185,58 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       ? tenantNameInput.trim() || selectedRoomObj?.name?.trim() || `রুম ${formatNum(roomNoInput, true)} ভাড়াটিয়া`
       : generalName.trim() || 'সম্মানিত ইউজার';
 
-  // Handler: Firebase Google Admin Login
-  const handleGoogleAdminLogin = async () => {
-    if (!loginAdminWithGoogle) return;
+  // Handler: One-time Google Cloud Admin Connect per device
+  const handleConnectAdminGoogle = async () => {
+    if (!onConnectAdminGoogle) return;
     setErrorMsg('');
-    setPendingState(null);
     setLoading(true);
-    const res = await loginAdminWithGoogle();
+    const res = await onConnectAdminGoogle();
     setLoading(false);
+
     if (res.success) {
-      onSuccessToast?.(`Firebase Auth (${res.email || ADMIN_GOOGLE_EMAIL}) এডমিন লগইন সফল!`);
+      setShowGoogleConnectPrompt(false);
+      if (res.needsPinSetup) {
+        setShowPinSetupMode(true);
+        onSuccessToast?.('Google ক্লাউড সংযুক্ত হয়েছে! এখন আপনার এডমিন পিন সেট করুন।');
+      } else {
+        onSuccessToast?.('Google ক্লাউড সংযুক্ত হয়েছে! এবার আপনার পিন দিয়ে লগইন করুন।');
+      }
+    } else {
+      setErrorMsg(res.error || 'Google ক্লাউড সংযোগ ব্যর্থ হয়েছে।');
+    }
+  };
+
+  // Handler: First-run PIN Setup (no hardcoded PIN fallback)
+  const handleSetupAdminPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSetupAdminPin) return;
+    setErrorMsg('');
+    if (setupPin.trim().length < 4) {
+      setErrorMsg('নতুন পিন কমপক্ষে ৪ সংখ্যার হতে হবে।');
+      return;
+    }
+    if (setupPin.trim() !== setupPinConfirm.trim()) {
+      setErrorMsg('পিন এবং নিশ্চিতকরণ পিন মিলছে না!');
+      return;
+    }
+
+    setLoading(true);
+    const res = await onSetupAdminPin(setupPin);
+    setLoading(false);
+
+    if (res.success) {
+      onSuccessToast?.('নতুন এডমিন পিন সেট ও লগইন সফল হয়েছে!');
+      setSetupPin('');
+      setSetupPinConfirm('');
+      setShowPinSetupMode(false);
       setWelcomeSuccess({
-        name: 'হৃদয় (Firebase এডমিন)',
-        subtitle: `Cloud Firestore নিরাপদ সিঙ্ক সক্রিয় (${res.email || ADMIN_GOOGLE_EMAIL})`,
-        offline: false,
+        name: 'হৃদয় (এডমিন)',
+        subtitle: 'Firestore Online Cloud Sync সক্রিয় হয়েছে',
+        offline: res.offline,
       });
     } else {
-      setErrorMsg(res.error || 'Google এডমিন লগইন ব্যর্থ হয়েছে।');
+      if (res.needsGoogleConnect) setShowGoogleConnectPrompt(true);
+      setErrorMsg(res.error || 'পিন সেটআপ ব্যর্থ হয়েছে।');
     }
   };
 
@@ -183,12 +256,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         : 'কর্তৃপক্ষ হৃদয় (এডমিন) হিসেবে লগইন সফল!';
       onSuccessToast?.(msg);
       setAdminPin('');
+      setShowGoogleConnectPrompt(false);
+      setShowPinSetupMode(false);
       setWelcomeSuccess({
         name: 'হৃদয় (এডমিন)',
-        subtitle: res.offline ? 'অফলাইন এডমিন সেশন চালু হয়েছে' : 'অনলাইন এডমিন সেশন চালু হয়েছে',
+        subtitle: res.offline ? 'অফলাইন এডমিন সেশন চালু হয়েছে' : 'অনলাইন ক্লাউড এডমিন সেশন চালু হয়েছে',
         offline: res.offline,
       });
     } else {
+      if (res.needsGoogleConnect) {
+        setShowGoogleConnectPrompt(true);
+      }
+      if (res.needsPinSetup) {
+        setShowPinSetupMode(true);
+      }
       setErrorMsg(res.error || 'ভুল পিন কোড! এডমিন লগইন ব্যর্থ।');
     }
   };
@@ -581,94 +662,184 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
               )}
 
-              {/* TAB 1: ADMIN LOGIN */}
+              {/* TAB 1: ADMIN PIN LOGIN + FIREBASE CLOUD CONNECTION */}
               {activeTab === 'admin' && (
                 <div className="space-y-4">
-                  {/* Firebase Google Admin Sign-In Card */}
-                  <div className="p-3.5 bg-gradient-to-br from-slate-900 to-slate-800 text-white rounded-xl border border-slate-700 space-y-2.5 shadow-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 font-bold text-xs text-cyan-300">
-                        <ShieldCheck className="w-4 h-4 text-cyan-400" />
-                        <span>Firebase Auth — নিরাপদ এডমিন লগইন</span>
+                  {/* Firebase Cloud Sync Connection Strip */}
+                  <div
+                    className={`p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                      isFirebaseAdmin
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                        : showGoogleConnectPrompt
+                        ? 'bg-amber-50 border-amber-300 text-amber-950'
+                        : 'bg-sky-50/70 border-sky-200 text-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Cloud
+                        className={`w-4 h-4 shrink-0 ${
+                          isFirebaseAdmin ? 'text-emerald-600' : 'text-sky-600'
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <div className="font-bold truncate">
+                          {isFirebaseAdmin && firebaseUser?.email
+                            ? `ক্লাউড সংযুক্ত: ${firebaseUser.email}`
+                            : firebaseConnected
+                            ? 'Firebase ক্লাউড প্রস্তুত (প্রথমবার Google সংযোগ করুন)'
+                            : 'Firebase ক্লাউড সিঙ্ক'}
+                        </div>
+                        <div className="text-[10.5px] opacity-80">
+                          {isFirebaseAdmin
+                            ? 'সব Android ফোনে লাইভ সিঙ্ক সক্রিয় — পরবর্তীতে শুধু পিন দিলেই চলবে'
+                            : 'একবার সংযোগ করলে পরবর্তীতে শুধু পিন দিয়ে সব ফোনে ডেটা সিঙ্ক হবে'}
+                        </div>
                       </div>
-                      {isFirebaseAdmin && (
-                        <span className="px-2 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 rounded text-[10px] font-bold">
-                          ✓ সংযুক্ত
-                        </span>
-                      )}
                     </div>
-                    <p className="text-[11px] text-slate-300 leading-relaxed">
-                      অনলাইন Cloud Firestore-এ স্থায়ী সংরক্ষণ, সিকিউরিটি রুলস সুরক্ষা ও ক্লাউড ব্যাকআপের জন্য অনুমোদিত Google অ্যাকাউন্ট (<strong>{ADMIN_GOOGLE_EMAIL}</strong>) দিয়ে সাইন-ইন করুন।
-                    </p>
+
                     {isFirebaseAdmin ? (
-                      <div className="text-[11px] bg-emerald-950/60 border border-emerald-500/30 rounded-lg px-3 py-2 text-emerald-200 font-medium">
-                        সংযুক্ত একাউন্ট: {firebaseUserEmail || ADMIN_GOOGLE_EMAIL}
-                      </div>
-                    ) : (
-                      loginAdminWithGoogle && (
+                      onDisconnectCloud && (
                         <button
                           type="button"
-                          onClick={handleGoogleAdminLogin}
-                          disabled={loading || !isOnline}
-                          className="w-full py-2.5 bg-white hover:bg-slate-100 disabled:bg-slate-600 disabled:text-slate-300 text-slate-900 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-2 shadow-xs"
+                          onClick={async () => {
+                            await onDisconnectCloud();
+                            onSuccessToast?.('Google ক্লাউড অ্যাকাউন্ট বিচ্ছিন্ন করা হয়েছে।');
+                          }}
+                          className="px-2.5 py-1 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded-lg text-[11px] font-bold shrink-0"
                         >
-                          <ShieldCheck className="w-4 h-4 text-blue-600" />
-                          <span>
-                            {!isOnline
-                              ? 'অফলাইন: Google লগইন অনলাইনে পাওয়া যাবে'
-                              : loading
-                              ? 'Google যাচাই চলছে...'
-                              : 'Google দিয়ে নিরাপদ এডমিন লগইন'}
-                          </span>
+                          সংযোগ বিচ্ছিন্ন
+                        </button>
+                      )
+                    ) : (
+                      onConnectAdminGoogle && (
+                        <button
+                          type="button"
+                          disabled={loading || !isOnline}
+                          onClick={handleConnectAdminGoogle}
+                          className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white rounded-lg text-[11px] font-bold shrink-0 shadow-2xs"
+                        >
+                          Google দিয়ে Firebase ক্লাউড সংযোগ করুন (প্রথমবার)
                         </button>
                       )
                     )}
                   </div>
 
-                  {/* Classic Online + Offline PIN Form */}
-                  <form onSubmit={handleAdminLogin} className="space-y-3 pt-1">
-                    <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-xl text-xs text-slate-700 space-y-1">
-                      <div className="flex items-center gap-1.5 font-bold text-blue-900">
-                        <Lock className="w-3.5 h-3.5 text-blue-600" />
-                        <span>অফলাইন ও দ্রুত এডমিন পিন লগইন (হৃদয়)</span>
+                  {showPinSetupMode && onSetupAdminPin ? (
+                    <form onSubmit={handleSetupAdminPin} className="space-y-3 pt-1">
+                      <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl text-xs text-indigo-950 space-y-1">
+                        <div className="flex items-center gap-1.5 font-bold">
+                          <Key className="w-4 h-4 text-indigo-600" />
+                          <span>প্রথমবার এডমিন গোপন পিন সেট করুন</span>
+                        </div>
+                        <p className="text-[11px] text-indigo-800 leading-relaxed">
+                          এই পিনটি নিরাপদ এনক্রিপ্টেড অবস্থায় Firebase Firestore ক্লাউডে সংরক্ষিত হবে এবং আপনার সব Android ফোনে একই পিনে লগইন করা যাবে।
+                        </p>
                       </div>
-                      <p className="text-slate-600 text-[11px] leading-relaxed">
-                        ইন্টারনেট না থাকলেও এডমিন পিন দিয়ে রুম এডিট ও হিসাব করতে পারবেন।
-                      </p>
-                    </div>
 
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        এডমিন গোপন পিন কোড:
-                      </label>
-                      <div className="relative">
-                        <input
-                          type="password"
-                          maxLength={10}
-                          value={adminPin}
-                          onChange={(e) => setAdminPin(e.target.value)}
-                          placeholder="৪ সংখ্যার গোপন পিন দিন"
-                          required
-                          className="w-full px-4 py-3 text-center text-xl tracking-widest font-mono font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none"
-                        />
-                        <div className="absolute right-3 top-3.5 text-slate-400">
-                          <Lock className="w-4 h-4" />
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">
+                            নতুন পিন (কমপক্ষে ৪ সংখ্যা):
+                          </label>
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={10}
+                            value={setupPin}
+                            onChange={(e) => setSetupPin(e.target.value)}
+                            placeholder="নতুন পিন লিখুন"
+                            required
+                            autoFocus
+                            className="w-full px-3 py-2.5 text-center text-base tracking-widest font-mono font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">
+                            পুনরায় পিন নিশ্চিত করুন:
+                          </label>
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={10}
+                            value={setupPinConfirm}
+                            onChange={(e) => setSetupPinConfirm(e.target.value)}
+                            placeholder="আবার লিখুন"
+                            required
+                            className="w-full px-3 py-2.5 text-center text-base tracking-widest font-mono font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none"
+                          />
                         </div>
                       </div>
-                      <span className="block text-[11px] text-slate-500 mt-1.5 text-center">
-                        (ডিফল্ট পিন: <strong>7540</strong> · অনলাইন/অফলাইন উভয় ক্ষেত্রে কাজ করে)
-                      </span>
-                    </div>
 
-                    <button
-                      type="submit"
-                      disabled={loading || !adminPin}
-                      className="w-full py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 text-white rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-2 shadow-xs"
-                    >
-                      <Unlock className="w-4 h-4" />
-                      <span>{loading ? 'যাচাই করা হচ্ছে...' : 'পিন দিয়ে এডমিন লগইন করুন'}</span>
-                    </button>
-                  </form>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="submit"
+                          disabled={loading || !setupPin || !setupPinConfirm}
+                          className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-300 text-white rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-2 shadow-xs"
+                        >
+                          <Key className="w-4 h-4" />
+                          <span>{loading ? 'সংরক্ষণ হচ্ছে...' : 'পিন সেট করে প্রবেশ করুন'}</span>
+                        </button>
+                        {hasCloudPinConfigured !== false && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowPinSetupMode(false);
+                              setErrorMsg('');
+                            }}
+                            className="px-3 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold"
+                          >
+                            পিন লগইন
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleAdminLogin} className="space-y-3 pt-1">
+                      <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-xl text-xs text-slate-700 space-y-1">
+                        <div className="flex items-center gap-1.5 font-bold text-blue-900">
+                          <ShieldCheck className="w-4 h-4 text-blue-600" />
+                          <span>নিরাপদ ও সরাসরি এডমিন পিন লগইন (হৃদয়)</span>
+                        </div>
+                        <p className="text-slate-600 text-[11px] leading-relaxed">
+                          একবার Google ক্লাউড সংযোগ করা থাকলে পরবর্তীতে শুধু আপনার গোপন পিন কোড দিয়েই লগইন ও সব ফোনে সিঙ্ক হবে।
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                          এডমিন গোপন পিন কোড:
+                        </label>
+                        <div className="relative">
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={10}
+                            value={adminPin}
+                            onChange={(e) => setAdminPin(e.target.value)}
+                            placeholder="আপনার গোপন পিন দিন"
+                            required
+                            autoFocus
+                            className="w-full px-4 py-3 text-center text-xl tracking-widest font-mono font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none"
+                          />
+                          <div className="absolute right-3 top-3.5 text-slate-400">
+                            <Lock className="w-4 h-4" />
+                          </div>
+                        </div>
+                        <span className="block text-[11px] text-slate-500 mt-1.5 text-center">
+                          (অনলাইন ক্লাউড ও অফলাইন — উভয় মোডে নিরাপদভাবে কাজ করে)
+                        </span>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={loading || !adminPin}
+                        className="w-full py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 text-white rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-2 shadow-xs"
+                      >
+                        <Unlock className="w-4 h-4" />
+                        <span>{loading ? 'যাচাই করা হচ্ছে...' : 'পিন দিয়ে এডমিন লগইন করুন'}</span>
+                      </button>
+                    </form>
+                  )}
                 </div>
               )}
 
@@ -809,54 +980,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         : userLoginType === 'tenant'
                         ? selectedRoomApproval?.status === 'approved'
                           ? 'ভাড়াটিয়া হিসেবে প্রবেশ করুন'
-                          : 'লগইন / এডমিনের অনুমতি নিন'
+                          : 'Google দিয়ে যাচাই ও অনুরোধ পাঠান'
                         : 'ইউজার হিসেবে প্রবেশ করুন'}
                     </span>
                   </button>
-
-                  {userLoginType === 'tenant' && loginTenantWithGoogle && isOnline && (
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={async () => {
-                        setErrorMsg('');
-                        setPendingState(null);
-                        setLoading(true);
-                        const res = await loginTenantWithGoogle(
-                          Number(roomNoInput),
-                          phoneInput,
-                          tenantNameInput.trim() || selectedRoomObj?.name
-                        );
-                        setLoading(false);
-                        if (res.success) {
-                          const displayName =
-                            res.user?.name ||
-                            tenantNameInput.trim() ||
-                            selectedRoomObj?.name ||
-                            `রুম ${roomNoInput} ভাড়াটিয়া`;
-                          onSuccessToast?.(`ওয়েলকাম ${displayName}! Google ভাড়াটিয়া লগইন সফল।`);
-                          setWelcomeSuccess({
-                            name: displayName,
-                            subtitle: `রুম নম্বর ${formatNum(roomNoInput, true)} (${FLOOR_NAMES_BN[ROOM_FLOOR_MAP[roomNoInput] || 2]})`,
-                            offline: false,
-                          });
-                        } else if (res.pendingApproval) {
-                          setPendingState({
-                            roomNo: Number(roomNoInput),
-                            message:
-                              res.error ||
-                              'Google অ্যাকাউন্ট নিবন্ধিত হয়েছে! এডমিন অনুমতি দিলেই প্রবেশ করতে পারবেন।',
-                          });
-                        } else {
-                          setErrorMsg(res.error || 'Google ভাড়াটিয়া লগইন ব্যর্থ।');
-                        }
-                      }}
-                      className="w-full py-2.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-2 shadow-2xs"
-                    >
-                      <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                      <span>Google দিয়ে নিরাপদ ভাড়াটিয়া লগইন (Firebase Auth)</span>
-                    </button>
-                  )}
                 </form>
               )}
 
@@ -905,7 +1032,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     ) : (
                       loginApprovals.map((req) => (
                         <div
-                          key={req.roomNo}
+                          key={req.id || req.roomNo}
                           className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-2 ${
                             req.status === 'pending'
                               ? 'bg-amber-50 border-amber-300'
@@ -943,7 +1070,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  onApproveTenant(req.roomNo, 'approved', req.tenantName, req.phone)
+                                  onApproveTenant(req.roomNo, 'approved', req.tenantName, req.phone, req.id)
                                 }
                                 className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1"
                               >
@@ -955,7 +1082,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  onApproveTenant(req.roomNo, 'rejected', req.tenantName, req.phone)
+                                  onApproveTenant(req.roomNo, 'rejected', req.tenantName, req.phone, req.id)
                                 }
                                 className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1"
                               >

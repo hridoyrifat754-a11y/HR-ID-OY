@@ -5,6 +5,7 @@ import { Header } from './components/Header';
 import { DashboardView } from './components/DashboardView';
 import { OfflineSyncBanner } from './components/OfflineSyncBanner';
 import { useCloudSync } from './hooks/useCloudSync';
+import { LegacyMigrationResult } from './services/firestoreService';
 import { Check, AlertCircle, RefreshCw, AlertTriangle } from 'lucide-react';
 
 // Lazy-load secondary tabs and heavy modals (splits jspdf, html2canvas, qrcode, etc. out of initial load)
@@ -13,6 +14,7 @@ const JointMeterManager = lazy(() => import('./components/JointMeterManager').th
 const BillingManager = lazy(() => import('./components/BillingManager').then((m) => ({ default: m.BillingManager })));
 const ReceiptModal = lazy(() => import('./components/ReceiptModal').then((m) => ({ default: m.ReceiptModal })));
 const BatchPrintModal = lazy(() => import('./components/BatchPrintModal').then((m) => ({ default: m.BatchPrintModal })));
+const MonthlyUtilitySheetModal = lazy(() => import('./components/MonthlyUtilitySheetModal').then((m) => ({ default: m.MonthlyUtilitySheetModal })));
 const BackupModal = lazy(() => import('./components/BackupModal').then((m) => ({ default: m.BackupModal })));
 const BulkRoomUpdateModal = lazy(() => import('./components/BulkRoomUpdateModal').then((m) => ({ default: m.BulkRoomUpdateModal })));
 const QuickRoomEditModal = lazy(() => import('./components/QuickRoomEditModal').then((m) => ({ default: m.QuickRoomEditModal })));
@@ -38,25 +40,103 @@ const ModalLoadingFallback = () => (
   </div>
 );
 
+function normalizeStoredDatabase(parsed: any): AppDatabase | null {
+  if (!parsed || !Array.isArray(parsed.rooms) || parsed.rooms.length === 0) return null;
+  const userSettings = parsed.settings || {};
+  const baseRooms = getFresh35Rooms();
+  const normalizedRooms = baseRooms.map((base) => {
+    const found = parsed.rooms.find((r: Room) => Number(r.no) === base.no);
+    return found ? { ...base, ...found, floor: ROOM_FLOOR_MAP[base.no] || found.floor } : base;
+  });
+  return {
+    rooms: normalizedRooms,
+    shared: parsed.shared || [],
+    bills: parsed.bills || [],
+    payments: parsed.payments || [],
+    loginApprovals: parsed.loginApprovals || [],
+    complaints: parsed.complaints || [],
+    lastUpdated: parsed.lastUpdated,
+    settings: {
+      ...DEFAULT_SETTINGS,
+      ...userSettings,
+      landlordName: 'হৃদয়',
+      landlordTitle:
+        userSettings.landlordTitle && !String(userSettings.landlordTitle).includes('পরিচালক')
+          ? userSettings.landlordTitle
+          : 'কর্তৃপক্ষ',
+      landlordPhone:
+        !userSettings.landlordPhone || userSettings.landlordPhone === '০১৭১১-০০০০০০'
+          ? '01939022271 / 09638194963'
+          : userSettings.landlordPhone,
+      buildingName:
+        userSettings.buildingName &&
+        userSettings.buildingName !== '৩৫ রুম বাড়ি (হৃদয়)' &&
+        userSettings.buildingName !== '৩৫ রুম বাড়ি হিসাব'
+          ? userSettings.buildingName
+          : 'আলম খান বিল্ডিং',
+    },
+  };
+}
+
+function loadStoredPermanentDatabase(): AppDatabase | null {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('alam_khan_permanent_db');
+    if (stored) {
+      return normalizeStoredDatabase(JSON.parse(stored));
+    }
+  } catch (e) {
+    console.error('Failed to parse stored data:', e);
+  }
+  return null;
+}
+
+function sanitizeDbForTenantView(db: AppDatabase, roomNo: number): AppDatabase {
+  const defaultRate = db.settings?.defaultUnitRate ?? 12;
+  return {
+    ...db,
+    rooms: (db.rooms || []).map((r) =>
+      Number(r.no) === roomNo
+        ? r
+        : {
+            id: r.id,
+            no: r.no,
+            floor: r.floor,
+            name: r.isOccupied ? r.name || `রুম ${r.no}` : '',
+            phone: '',
+            rent: 0,
+            rate: defaultRate,
+            isOccupied: Boolean(r.isOccupied),
+            notes: '',
+          }
+    ),
+    bills: (db.bills || []).filter((b) => Number(b.roomNo) === roomNo),
+    payments: (db.payments || []).filter((p) => Number(p.roomNo) === roomNo),
+    loginApprovals: (db.loginApprovals || []).filter((a) => Number(a.roomNo) === roomNo),
+    complaints: (db.complaints || []).filter((c) => Number(c.roomNo) === roomNo),
+  };
+}
+
 export default function App() {
   const remoteMergeRef = useRef<(remoteDb: AppDatabase) => void>(() => {});
+  const partialFirestoreRef = useRef<(partial: Partial<AppDatabase>) => void>(() => {});
+  const migrationToastRef = useRef<(result: LegacyMigrationResult) => void>(() => {});
   const lastForegroundSyncRef = useRef<number>(0);
 
-  // Cloud sync & Authority security hook with complete Auth + Firestore + SSE Real-Time features
+  // Cloud sync & Authority security hook (Firebase Firestore primary + PIN lock + optional Express mirror)
   const {
     authSession,
     isOwner,
     isSyncing,
     isOnline,
-    lastUpdated,
-    syncError,
+    pendingSyncCount,
     firebaseUser,
     isFirebaseAdmin,
     firebaseConnected,
-    firebaseQuotaError,
-    pendingSyncCount,
-    loginAdminWithGoogle,
-    loginTenantWithGoogle,
+    cloudPinConfig,
+    connectAdminGoogle,
+    setupAdminPin,
+    disconnectCloudAccount,
+    runLegacyMigrationToFirestore,
     loginAdmin,
     logoutAdmin,
     loginTenant,
@@ -64,71 +144,35 @@ export default function App() {
     approveTenantLogin,
     submitComplaint,
     replyComplaint,
-    recordPaymentInFirestore,
-    removeBillFromFirestore,
-    removeSharedFromFirestore,
-    clearFirestoreTransactions,
+    recordPayment,
     syncPendingNow,
     logoutUser,
-    logoutAll,
-    verifyPin,
     fetchLatestDatabase,
     saveDatabaseOnline,
     changeAdminPin,
-  } = useCloudSync((remoteDb) => {
-    remoteMergeRef.current(remoteDb);
-  });
+  } = useCloudSync(
+    (remoteDb) => {
+      remoteMergeRef.current(remoteDb);
+    },
+    (partial) => {
+      partialFirestoreRef.current(partial);
+    },
+    (migResult) => {
+      migrationToastRef.current(migResult);
+    }
+  );
 
-  // Load database with multi-layer persistence fallback ONLY for verified Admin or Tenant sessions
+  // Load persisted database on boot ONLY for authenticated Admin or Tenant sessions (Guest sees blank screen)
   const [database, setDatabase] = useState<AppDatabase>(() => {
     if (!authSession.isLoggedIn || (authSession.role !== 'admin' && authSession.role !== 'tenant')) {
       return getFreshEmptyDatabase();
     }
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('alam_khan_permanent_db');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (parsed.rooms && parsed.rooms.length > 0) {
-          const userSettings = parsed.settings || {};
-          const baseRooms = getFresh35Rooms();
-          const normalizedRooms = baseRooms.map((base) => {
-            const found = parsed.rooms.find((r: Room) => Number(r.no) === base.no);
-            return found ? { ...base, ...found, floor: ROOM_FLOOR_MAP[base.no] || found.floor } : base;
-          });
-          return {
-            rooms: normalizedRooms,
-            shared: parsed.shared || [],
-            bills: parsed.bills || [],
-            payments: parsed.payments || [],
-            loginApprovals: parsed.loginApprovals || [],
-            complaints: parsed.complaints || [],
-            lastUpdated: parsed.lastUpdated,
-            settings: {
-              ...DEFAULT_SETTINGS,
-              ...userSettings,
-              landlordName: 'হৃদয়',
-              landlordTitle:
-                userSettings.landlordTitle && !String(userSettings.landlordTitle).includes('পরিচালক')
-                  ? userSettings.landlordTitle
-                  : 'কর্তৃপক্ষ',
-              landlordPhone:
-                !userSettings.landlordPhone || userSettings.landlordPhone === '০১৭১১-০০০০০০'
-                  ? '01939022271 / 09638194963'
-                  : userSettings.landlordPhone,
-              buildingName:
-                userSettings.buildingName &&
-                userSettings.buildingName !== '৩৫ রুম বাড়ি (হৃদয়)' &&
-                userSettings.buildingName !== '৩৫ রুম বাড়ি হিসাব'
-                  ? userSettings.buildingName
-                  : 'আলম খান বিল্ডিং',
-            },
-          };
-        }
-      }
-    } catch (e) {
-      console.error('Failed to parse stored data:', e);
+    const storedDb = loadStoredPermanentDatabase();
+    if (!storedDb) return getFreshEmptyDatabase();
+    if (authSession.role === 'tenant' && authSession.roomNo) {
+      return sanitizeDbForTenantView(storedDb, authSession.roomNo);
     }
-    return getFreshEmptyDatabase();
+    return storedDb;
   });
 
   // Active tab state
@@ -142,6 +186,7 @@ export default function App() {
   // Modal states
   const [activeReceiptBill, setActiveReceiptBill] = useState<BillRecord | null>(null);
   const [showBatchPrint, setShowBatchPrint] = useState(false);
+  const [showMonthlyUtilitySheet, setShowMonthlyUtilitySheet] = useState(false);
   const [showSettingsBackup, setShowSettingsBackup] = useState(false);
   const [defaultBillingRoomNo, setDefaultBillingRoomNo] = useState<number | undefined>(undefined);
   const [showBulkRoomModal, setShowBulkRoomModal] = useState(false);
@@ -190,14 +235,16 @@ export default function App() {
     roomNo: number,
     status: 'approved' | 'rejected' | 'pending',
     tenantName?: string,
-    phone?: string
+    phone?: string,
+    approvalId?: string
   ) => {
     const res = await approveTenantLogin(
       roomNo,
       status,
       tenantName,
       phone,
-      database.loginApprovals || []
+      database.loginApprovals || [],
+      approvalId
     );
     if (res.loginApprovals) {
       setDatabase((prev) => ({
@@ -224,35 +271,65 @@ export default function App() {
   };
 
   const handlePaymentSubmit = (payment: PaymentRecord) => {
-    recordPaymentInFirestore(payment);
-    commitAndSync((prev) => {
-      const existingPayments = prev.payments || [];
-      const updatedPayments = [payment, ...existingPayments];
+    recordPayment(payment);
 
-      // Update the monthly bill record's paid and due balances if it exists for this month
-      const updatedBills = prev.bills.map((b) => {
-        if (b.roomId === payment.roomId && b.month === payment.month) {
-          const newPaid = b.paid + payment.amount;
-          const newDue = Math.max(0, b.total - newPaid);
-          return {
-            ...b,
-            paid: newPaid,
-            due: newDue,
-            paymentMethod: payment.method,
-            trxId: payment.trxId || b.trxId,
-          };
-        }
-        return b;
+    if (!isOwner) {
+      // Tenants only write their pending payment slip to /payments (never overwrite /bills)
+      setDatabase((prev) => ({
+        ...prev,
+        payments: [payment, ...(prev.payments || [])],
+      }));
+      showToast(`রুম ${payment.roomNo}-এর বিল পেমেন্ট স্লিপ ক্লাউডে জমা দেওয়া হয়েছে!`, 'success');
+      return;
+    }
+
+    const matchingBills = database.bills
+      .filter((b) => b.roomId === payment.roomId && b.month === payment.month)
+      .map((b) => {
+        const newPaid = b.paid + payment.amount;
+        const newDue = Math.max(0, b.total - newPaid);
+        return {
+          ...b,
+          paid: newPaid,
+          due: newDue,
+          paymentMethod: payment.method,
+          trxId: payment.trxId || b.trxId,
+        };
       });
 
-      return {
-        ...prev,
-        payments: updatedPayments,
-        bills: updatedBills,
-      };
-    }, `রুম ${payment.roomNo} এর বিল পেমেন্ট`);
+    commitAndSync(
+      (prev) => {
+        const existingPayments = prev.payments || [];
+        const updatedPayments = [payment, ...existingPayments];
 
-    showToast(`রুম ${payment.roomNo}-এর বিল পেমেন্ট স্লিপ সফলভাবে জমা দেওয়া হয়েছে!`, 'success');
+        const updatedBills = prev.bills.map((b) => {
+          if (b.roomId === payment.roomId && b.month === payment.month) {
+            const newPaid = b.paid + payment.amount;
+            const newDue = Math.max(0, b.total - newPaid);
+            return {
+              ...b,
+              paid: newPaid,
+              due: newDue,
+              paymentMethod: payment.method,
+              trxId: payment.trxId || b.trxId,
+            };
+          }
+          return b;
+        });
+
+        return {
+          ...prev,
+          payments: updatedPayments,
+          bills: updatedBills,
+        };
+      },
+      `রুম ${payment.roomNo} এর বিল পেমেন্ট`,
+      matchingBills.length === 1
+        ? { type: 'bill', bill: matchingBills[0] }
+        : matchingBills.length > 1
+        ? { type: 'bills', bills: matchingBills }
+        : undefined
+    );
   };
 
   // Safe merge algorithm:
@@ -423,12 +500,12 @@ export default function App() {
     []
   );
 
-  // Instant Real-Time SSE/Firestore Broadcast Applier
+  // Instant Real-Time SSE Broadcast Applier
   const applyRemoteDatabaseUpdate = useCallback(
     (remoteDb: AppDatabase) => {
       setDatabase((prev) => {
         const merged = mergeDatabaseSafely(prev, remoteDb, true);
-        if (authSession.isLoggedIn && (authSession.role === 'admin' || authSession.role === 'tenant')) {
+        if (authSession.isLoggedIn && authSession.role === 'admin') {
           try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
             localStorage.setItem('alam_khan_permanent_db', JSON.stringify(merged));
@@ -441,11 +518,90 @@ export default function App() {
     [mergeDatabaseSafely, authSession.isLoggedIn, authSession.role]
   );
 
+  // Instant Real-Time Firestore Snapshot Applier (Admin & Approved Tenant)
+  const applyPartialFirestoreUpdate = useCallback(
+    (partial: Partial<AppDatabase>) => {
+      setDatabase((prev) => {
+        const baseRooms = getFresh35Rooms();
+        const nextRooms = partial.rooms
+          ? baseRooms.map((base) => {
+              const found = partial.rooms!.find((r) => Number(r.no) === base.no);
+              return found ? { ...base, ...found, floor: Number(found.floor) || ROOM_FLOOR_MAP[base.no] || 2 } : base;
+            })
+          : prev.rooms;
+
+        const nextDb: AppDatabase = {
+          ...prev,
+          rooms: nextRooms,
+          shared: partial.shared !== undefined ? partial.shared : prev.shared,
+          bills: partial.bills !== undefined ? partial.bills : prev.bills,
+          payments: partial.payments !== undefined ? partial.payments : prev.payments,
+          complaints: partial.complaints !== undefined ? partial.complaints : prev.complaints,
+          loginApprovals:
+            partial.loginApprovals !== undefined ? partial.loginApprovals : prev.loginApprovals,
+          settings: partial.settings
+            ? {
+                ...DEFAULT_SETTINGS,
+                ...prev.settings,
+                ...partial.settings,
+              }
+            : prev.settings,
+          lastUpdated: partial.lastUpdated || new Date().toISOString(),
+        };
+
+        const finalDb =
+          authSession.role === 'tenant' && authSession.roomNo
+            ? sanitizeDbForTenantView(nextDb, authSession.roomNo)
+            : nextDb;
+
+        if (authSession.isLoggedIn && authSession.role === 'admin') {
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(finalDb));
+            localStorage.setItem('alam_khan_permanent_db', JSON.stringify(finalDb));
+            localStorage.setItem('alam_khan_permanent_rooms', JSON.stringify(finalDb.rooms));
+          } catch {}
+        }
+
+        return finalDb;
+      });
+    },
+    [authSession.isLoggedIn, authSession.role, authSession.roomNo]
+  );
+
   useEffect(() => {
     remoteMergeRef.current = applyRemoteDatabaseUpdate;
   }, [applyRemoteDatabaseUpdate]);
 
-  // Initial cloud fetch on mount (authoritative merge + push local if admin and cloud empty)
+  useEffect(() => {
+    partialFirestoreRef.current = applyPartialFirestoreUpdate;
+  }, [applyPartialFirestoreUpdate]);
+
+  useEffect(() => {
+    migrationToastRef.current = (mig) => {
+      if (mig.migrated) {
+        showToast(
+          `পুরোনো ডেটা যাচাই সম্পন্ন: ${mig.addedRooms} রুম ও ${mig.addedBills} বিল Firestore ক্লাউডে নিরাপদে সিঙ্ক হয়েছে!`,
+          'success'
+        );
+      }
+    };
+  }, []);
+
+  // Immediately restore saved local database when Admin or Tenant logs in (handles static hosting/APK/offline smoothly)
+  useEffect(() => {
+    if (!authSession.isLoggedIn) return;
+    const storedDb = loadStoredPermanentDatabase();
+    if (!storedDb) return;
+
+    if (authSession.role === 'admin') {
+      setDatabase((prev) => mergeDatabaseSafely(prev, storedDb, false));
+    } else if (authSession.role === 'tenant' && authSession.roomNo) {
+      const scoped = sanitizeDbForTenantView(storedDb, authSession.roomNo);
+      setDatabase((prev) => mergeDatabaseSafely(prev, scoped, false));
+    }
+  }, [authSession.isLoggedIn, authSession.role, authSession.roomNo, mergeDatabaseSafely]);
+
+  // Initial server fetch on mount / login (authoritative merge + push local if admin and server empty)
   useEffect(() => {
     let isMounted = true;
     lastForegroundSyncRef.current = Date.now();
@@ -453,7 +609,7 @@ export default function App() {
       if (isMounted && cloudDb) {
         setDatabase((prev) => {
           const merged = mergeDatabaseSafely(prev, cloudDb, true);
-          if (authSession.isLoggedIn && (authSession.role === 'admin' || authSession.role === 'tenant')) {
+          if (authSession.isLoggedIn && authSession.role === 'admin') {
             try {
               localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
               localStorage.setItem('alam_khan_permanent_db', JSON.stringify(merged));
@@ -476,7 +632,7 @@ export default function App() {
     };
   }, [fetchLatestDatabase, mergeDatabaseSafely, saveDatabaseOnline, isOwner, authSession.isLoggedIn, authSession.role]);
 
-  // Sync on app foreground / focus / network reconnect (throttled to prevent redundant startup storms)
+  // Sync on app foreground / focus / network reconnect
   useEffect(() => {
     const syncNow = (force = false) => {
       const nowMs = Date.now();
@@ -510,9 +666,9 @@ export default function App() {
     };
   }, [fetchLatestDatabase, applyRemoteDatabaseUpdate]);
 
-  // Save to localStorage immediately on any database change (only for authenticated admin/tenant)
+  // Save full local backup ONLY during Admin session (never let tenant/guest view overwrite full backup)
   useEffect(() => {
-    if (!authSession.isLoggedIn || (authSession.role !== 'admin' && authSession.role !== 'tenant')) {
+    if (!authSession.isLoggedIn || authSession.role !== 'admin') {
       return;
     }
     try {
@@ -524,9 +680,13 @@ export default function App() {
     }
   }, [database, authSession.isLoggedIn, authSession.role]);
 
-  // Helper to commit changes locally and push to online cloud storage
-  // GUARANTEE: Admin updates propagate immediately & permanently without losing local changes!
-  const commitAndSync = async (updater: (prev: AppDatabase) => AppDatabase, actionName?: string) => {
+  // Helper to commit changes locally and push to Firebase Firestore (+ optional Express mirror)
+  // GUARANTEE: Admin updates propagate immediately & permanently across all Android phones!
+  const commitAndSync = async (
+    updater: (prev: AppDatabase) => AppDatabase,
+    actionName?: string,
+    granularity?: NonNullable<Parameters<typeof saveDatabaseOnline>[1]>['granularity']
+  ) => {
     const baseNext = updater(database);
     const nextDb: AppDatabase = {
       ...baseNext,
@@ -536,8 +696,8 @@ export default function App() {
     // 1. Synchronously update state
     setDatabase(nextDb);
 
-    // 2. Synchronously write to localStorage backup keys ONLY for authenticated Admin or Tenant
-    if (authSession.isLoggedIn && (authSession.role === 'admin' || authSession.role === 'tenant')) {
+    // 2. Synchronously write to localStorage backup keys ONLY for authenticated Admin
+    if (authSession.isLoggedIn && authSession.role === 'admin') {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(nextDb));
         localStorage.setItem('alam_khan_permanent_db', JSON.stringify(nextDb));
@@ -547,109 +707,144 @@ export default function App() {
       }
     }
 
-    // 3. Asynchronously push to server (Admin gets allowFullRoomUpdate: true)
-    saveDatabaseOnline(nextDb, { allowFullRoomUpdate: isOwner }).then((res) => {
+    // 3. Asynchronously push to Firestore (+ Express mirror if available)
+    saveDatabaseOnline(nextDb, { allowFullRoomUpdate: isOwner, granularity }).then((res) => {
       if (res.success) {
         if (actionName) {
           showToast(`${actionName} সংরক্ষিত হয়েছে!`, 'success');
         }
+      } else if (res.error) {
+        showToast(res.error, 'error');
       }
     });
   };
 
   // Handler: Save or Update Single Room
   const handleSaveRoom = (updatedRoom: Room) => {
-    commitAndSync((prev) => {
-      const exists = prev.rooms.some((r) => r.id === updatedRoom.id || r.no === updatedRoom.no);
-      let newRooms: Room[];
-      if (exists) {
-        newRooms = prev.rooms.map((r) =>
-          r.id === updatedRoom.id || r.no === updatedRoom.no ? updatedRoom : r
-        );
-      } else {
-        newRooms = [...prev.rooms, updatedRoom];
-      }
-      return { ...prev, rooms: newRooms };
-    }, `রুম ${updatedRoom.no} আপডেট`);
+    commitAndSync(
+      (prev) => {
+        const exists = prev.rooms.some((r) => r.id === updatedRoom.id || r.no === updatedRoom.no);
+        let newRooms: Room[];
+        if (exists) {
+          newRooms = prev.rooms.map((r) =>
+            r.id === updatedRoom.id || r.no === updatedRoom.no ? updatedRoom : r
+          );
+        } else {
+          newRooms = [...prev.rooms, updatedRoom];
+        }
+        return { ...prev, rooms: newRooms };
+      },
+      `রুম ${updatedRoom.no} আপডেট`,
+      { type: 'room', room: updatedRoom }
+    );
   };
 
   // Handler: Batch Save All Rooms
   const handleBatchSaveRooms = (updatedRooms: Room[]) => {
-    commitAndSync((prev) => ({
-      ...prev,
-      rooms: updatedRooms,
-    }), 'সকল রুম সফলভাবে আপডেট');
+    commitAndSync(
+      (prev) => ({
+        ...prev,
+        rooms: updatedRooms,
+      }),
+      'সকল রুম সফলভাবে আপডেট',
+      { type: 'rooms', rooms: updatedRooms }
+    );
   };
 
   // Handler: Delete/Clear Room Tenant
   const handleDeleteRoomTenant = (roomId: string) => {
     const room = database.rooms.find((r) => r.id === roomId);
-    commitAndSync((prev) => ({
-      ...prev,
-      rooms: prev.rooms.map((r) =>
-        r.id === roomId
-          ? { ...r, name: '', phone: '', isOccupied: false, notes: '' }
-          : r
-      ),
-    }), room ? `রুম ${room.no} এর ভাড়াটিয়া তথ্য অপসারণ` : 'ভাড়াটিয়া তথ্য অপসারিত');
+    const clearedRoom: Room | undefined = room
+      ? { ...room, name: '', phone: '', isOccupied: false, notes: '' }
+      : undefined;
+    commitAndSync(
+      (prev) => ({
+        ...prev,
+        rooms: prev.rooms.map((r) =>
+          r.id === roomId
+            ? { ...r, name: '', phone: '', isOccupied: false, notes: '' }
+            : r
+        ),
+      }),
+      room ? `রুম ${room.no} এর ভাড়াটিয়া তথ্য অপসারণ` : 'ভাড়াটিয়া তথ্য অপসারিত',
+      clearedRoom ? { type: 'room', room: clearedRoom } : undefined
+    );
   };
 
   // Handler: Save Dining Sub-Meter Record
   const handleSaveShared = (record: JointMeterRecord) => {
-    commitAndSync((prev) => {
-      const idx = prev.shared.findIndex((s) => s.id === record.id);
-      let newShared: JointMeterRecord[];
-      if (idx >= 0) {
-        newShared = [...prev.shared];
-        newShared[idx] = record;
-      } else {
-        newShared = [record, ...prev.shared];
-      }
-      return { ...prev, shared: newShared };
-    }, 'ডাইনিং সাব-মিটার রিডিং');
+    commitAndSync(
+      (prev) => {
+        const idx = prev.shared.findIndex((s) => s.id === record.id);
+        let newShared: JointMeterRecord[];
+        if (idx >= 0) {
+          newShared = [...prev.shared];
+          newShared[idx] = record;
+        } else {
+          newShared = [record, ...prev.shared];
+        }
+        return { ...prev, shared: newShared };
+      },
+      'ডাইনিং সাব-মিটার রিডিং',
+      { type: 'shared', record }
+    );
   };
 
   // Handler: Delete Dining Sub-Meter Record
   const handleDeleteShared = (id: string) => {
-    removeSharedFromFirestore(id);
-    commitAndSync((prev) => ({
-      ...prev,
-      shared: prev.shared.filter((s) => s.id !== id),
-    }), 'ডাইনিং মিটার রেকর্ড অপসারিত');
+    commitAndSync(
+      (prev) => ({
+        ...prev,
+        shared: prev.shared.filter((s) => s.id !== id),
+      }),
+      'ডাইনিং মিটার রেকর্ড অপসারিত',
+      { type: 'delete-shared', id }
+    );
   };
 
   // Handler: Save or Update Monthly Bill
   const handleSaveBill = (bill: BillRecord) => {
-    commitAndSync((prev) => {
-      const idx = prev.bills.findIndex((b) => b.id === bill.id);
-      let newBills: BillRecord[];
-      if (idx >= 0) {
-        newBills = [...prev.bills];
-        newBills[idx] = bill;
-      } else {
-        newBills = [bill, ...prev.bills];
-      }
-      return { ...prev, bills: newBills };
-    }, `রুম ${bill.roomNo} এর বিল`);
+    commitAndSync(
+      (prev) => {
+        const idx = prev.bills.findIndex((b) => b.id === bill.id);
+        let newBills: BillRecord[];
+        if (idx >= 0) {
+          newBills = [...prev.bills];
+          newBills[idx] = bill;
+        } else {
+          newBills = [bill, ...prev.bills];
+        }
+        return { ...prev, bills: newBills };
+      },
+      `রুম ${bill.roomNo} এর বিল`,
+      { type: 'bill', bill }
+    );
   };
 
   // Handler: Unit-Wise Separate Billing Batch Save (Admin)
   const handleSaveBillsBatch = (newBills: BillRecord[]) => {
-    commitAndSync((prev) => {
-      const billMap = new Map<string, BillRecord>();
-      prev.bills.forEach((b) => billMap.set(b.id, b));
-      newBills.forEach((b) => billMap.set(b.id, b));
-      return { ...prev, bills: Array.from(billMap.values()) };
-    }, `ইউনিট ভিত্তিক ${newBills.length}টি আলাদা বিল`);
+    commitAndSync(
+      (prev) => {
+        const billMap = new Map<string, BillRecord>();
+        prev.bills.forEach((b) => billMap.set(b.id, b));
+        newBills.forEach((b) => billMap.set(b.id, b));
+        return { ...prev, bills: Array.from(billMap.values()) };
+      },
+      `ইউনিট ভিত্তিক ${newBills.length}টি আলাদা বিল`,
+      { type: 'bills', bills: newBills }
+    );
   };
 
   // Handler: Delete Monthly Bill
   const handleDeleteBill = (billId: string) => {
-    removeBillFromFirestore(billId);
-    commitAndSync((prev) => ({
-      ...prev,
-      bills: prev.bills.filter((b) => b.id !== billId),
-    }), 'বিল অপসারিত');
+    commitAndSync(
+      (prev) => ({
+        ...prev,
+        bills: prev.bills.filter((b) => b.id !== billId),
+      }),
+      'বিল অপসারিত',
+      { type: 'delete-bill', billId }
+    );
   };
 
   // Handler: Submit Tenant Complaint / Help Desk Message
@@ -677,7 +872,7 @@ export default function App() {
     status: 'pending' | 'in_progress' | 'resolved',
     adminReply?: string
   ) => {
-    const res = await replyComplaint(id, status, adminReply);
+    const res = await replyComplaint(id, status, adminReply, database.complaints || []);
     if (res.success && res.complaints) {
       setDatabase((prev) => ({
         ...prev,
@@ -691,21 +886,34 @@ export default function App() {
 
   // Handler: Update Payment in Receipt modal
   const handleUpdatePayment = (billId: string, paidAmount: number) => {
-    commitAndSync((prev) => ({
-      ...prev,
-      bills: prev.bills.map((b) => {
-        if (b.id === billId) {
+    const targetBill = database.bills.find((b) => b.id === billId);
+    const updatedBillForSync: BillRecord | undefined = targetBill
+      ? (() => {
           const newPaid = Math.max(0, paidAmount);
-          const newDue = Math.max(0, b.total - newPaid);
-          const updated = { ...b, paid: newPaid, due: newDue };
-          if (activeReceiptBill && activeReceiptBill.id === billId) {
-            setActiveReceiptBill(updated);
+          const newDue = Math.max(0, targetBill.total - newPaid);
+          return { ...targetBill, paid: newPaid, due: newDue };
+        })()
+      : undefined;
+
+    commitAndSync(
+      (prev) => ({
+        ...prev,
+        bills: prev.bills.map((b) => {
+          if (b.id === billId) {
+            const newPaid = Math.max(0, paidAmount);
+            const newDue = Math.max(0, b.total - newPaid);
+            const updated = { ...b, paid: newPaid, due: newDue };
+            if (activeReceiptBill && activeReceiptBill.id === billId) {
+              setActiveReceiptBill(updated);
+            }
+            return updated;
           }
-          return updated;
-        }
-        return b;
+          return b;
+        }),
       }),
-    }), 'জমা টাকা আপডেট');
+      'জমা টাকা আপডেট',
+      updatedBillForSync ? { type: 'bill', bill: updatedBillForSync } : undefined
+    );
   };
 
   // Handler: Reset All Balances & Bills to 0 for a fresh start (opens inline confirmation modal)
@@ -720,8 +928,7 @@ export default function App() {
 
   const confirmExecuteResetAllToZero = async () => {
     const fresh = getFreshEmptyDatabase();
-    await clearFirestoreTransactions();
-    commitAndSync(() => fresh, 'সকল টাকার অংক শূন্য (০)');
+    commitAndSync(() => fresh, 'সকল টাকার অংক শূন্য (০)', { type: 'reset-all' });
     try {
       localStorage.removeItem('house35_joint_meter_v2');
       localStorage.removeItem('house35_joint_meter_v1');
@@ -797,18 +1004,12 @@ export default function App() {
         </div>
       )}
 
-      {/* Offline / Cloud Sync / App Update Indicator Banner */}
+      {/* Offline / Pending Sync / App Update Indicator Banner */}
       <OfflineSyncBanner
         isOnline={isOnline}
         isSyncing={isSyncing}
-        firebaseConnected={firebaseConnected}
-        isFirebaseAdmin={isFirebaseAdmin}
-        firebaseUserEmail={firebaseUser?.email}
         pendingSyncCount={pendingSyncCount}
-        firebaseQuotaError={firebaseQuotaError}
-        isOwner={isOwner}
         onSyncNow={syncPendingNow}
-        onOpenAdminGoogleLogin={handleOpenAdminLogin}
       />
 
       {/* Main Viewport */}
@@ -828,6 +1029,7 @@ export default function App() {
             }}
             onViewReceipt={(b) => setActiveReceiptBill(b)}
             onOpenBatchPrint={() => setShowBatchPrint(true)}
+            onOpenMonthlyUtilitySheet={() => setShowMonthlyUtilitySheet(true)}
             onNavigateTab={setActiveTab}
             onOpenBulkRoomUpdate={(targetNo) => {
               setTargetBulkRoomNo(targetNo);
@@ -902,6 +1104,7 @@ export default function App() {
               onSaveBillsBatch={handleSaveBillsBatch}
               onDeleteBill={handleDeleteBill}
               onViewReceipt={(b) => setActiveReceiptBill(b)}
+              onOpenMonthlyUtilitySheet={() => setShowMonthlyUtilitySheet(true)}
               isOwner={isOwner}
               onOpenAdminPin={handleOpenAdminLogin}
               authSession={authSession}
@@ -938,6 +1141,7 @@ export default function App() {
           <ReceiptModal
             bill={activeReceiptBill}
             room={database.rooms.find((r) => r.id === activeReceiptBill.roomId)}
+            shared={database.shared}
             settings={database.settings}
             onClose={() => setActiveReceiptBill(null)}
             onUpdatePayment={handleUpdatePayment}
@@ -948,6 +1152,7 @@ export default function App() {
         {showBatchPrint && isOwner && (
           <BatchPrintModal
             bills={database.bills}
+            shared={database.shared}
             settings={database.settings}
             selectedMonth={selectedMonth}
             isOwner={isOwner}
@@ -955,21 +1160,53 @@ export default function App() {
           />
         )}
 
+        {showMonthlyUtilitySheet && (
+          <MonthlyUtilitySheetModal
+            rooms={database.rooms}
+            bills={database.bills}
+            settings={database.settings}
+            selectedMonth={selectedMonth}
+            isOwner={isOwner}
+            onOpenAdminPin={handleOpenAdminLogin}
+            onClose={() => setShowMonthlyUtilitySheet(false)}
+          />
+        )}
+
         {showSettingsBackup && (
           <BackupModal
             database={database}
             onRestoreDatabase={(newDb) => {
-              commitAndSync(() => newDb, 'ডাটাবেজ রিস্টোর');
+              commitAndSync(() => newDb, 'ডাটাবেজ রিস্টোর', { type: 'full' });
             }}
             onUpdateSettings={(newSettings) => {
-              commitAndSync((prev) => ({ ...prev, settings: newSettings }), 'সেটিংস আপডেট');
+              commitAndSync((prev) => ({ ...prev, settings: newSettings }), 'সেটিংস আপডেট', {
+                type: 'settings',
+                settings: newSettings,
+              });
             }}
             onClose={() => setShowSettingsBackup(false)}
             onResetAllToZero={handleResetAllToZero}
             isOwner={isOwner}
-            isFirebaseAdmin={isFirebaseAdmin}
             onSyncNow={syncPendingNow}
             onOpenAdminPin={handleOpenAdminLogin}
+            firebaseConnected={firebaseConnected}
+            firebaseUserEmail={firebaseUser?.email}
+            isFirebaseAdmin={isFirebaseAdmin}
+            onMigrateLegacyToCloud={async () => {
+              const res = await runLegacyMigrationToFirestore(database);
+              if (!res) {
+                return {
+                  success: false,
+                  message: 'আগে Google ও পিন দিয়ে এডমিন ক্লাউড সংযোগ করুন।',
+                };
+              }
+              return {
+                success: true,
+                message: res.migrated
+                  ? `যাচাই ও মাইগ্রেশন সফল (${res.addedRooms} রুম, ${res.addedBills} বিল, ${res.addedShared} ডাইনিং মিটার যুক্ত হয়েছে)!`
+                  : 'পুরোনো ডেটা যাচাই সম্পন্ন — সব তথ্য আগেই Firestore ক্লাউডে নিরাপদে রয়েছে!',
+              };
+            }}
           />
         )}
       </Suspense>
@@ -1037,10 +1274,13 @@ export default function App() {
             rooms={database.rooms}
             loginApprovals={database.loginApprovals || []}
             isOnline={isOnline}
+            firebaseUser={firebaseUser}
             isFirebaseAdmin={isFirebaseAdmin}
-            firebaseUserEmail={firebaseUser?.email}
-            loginAdminWithGoogle={loginAdminWithGoogle}
-            loginTenantWithGoogle={loginTenantWithGoogle}
+            firebaseConnected={firebaseConnected}
+            hasCloudPinConfigured={cloudPinConfig === undefined ? null : Boolean(cloudPinConfig)}
+            onConnectAdminGoogle={connectAdminGoogle}
+            onSetupAdminPin={setupAdminPin}
+            onDisconnectCloud={disconnectCloudAccount}
             loginAdmin={loginAdmin}
             logoutAdmin={() => {
               logoutAdmin();

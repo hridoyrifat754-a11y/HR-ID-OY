@@ -50,14 +50,27 @@ export class AppErrorBoundary extends React.Component<
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <RefreshCw className="w-4 h-4" />
-              <span>পুনরায় লোড করুন</span>
-            </button>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>পুনরায় লোড করুন</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const clearFn = (window as unknown as { __akClearSwAndReload?: () => void }).__akClearSwAndReload;
+                  if (clearFn) clearFn();
+                  else window.location.reload();
+                }}
+                className="w-full py-2 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[11px] font-semibold transition-colors"
+              >
+                ক্যাশ পরিষ্কার করে আবার চালু করুন
+              </button>
+            </div>
           </div>
         </div>
       );

@@ -70,7 +70,13 @@ function getFreshEmptyDatabase() {
   };
 }
 
-// Load or initialize security settings (Default Owner PIN: 7540 on first seed only)
+// Load security settings (preserves existing data/security.json without hardcoded PIN literals)
+function hashPinScrypt(pin: string, existingSalt?: string): { salt: string; hash: string } {
+  const salt = existingSalt || crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(String(pin), salt, 64).toString('hex');
+  return { salt, hash };
+}
+
 function getSecuritySettings() {
   if (fs.existsSync(SECURITY_FILE)) {
     try {
@@ -88,7 +94,6 @@ function getSecuritySettings() {
     }
   }
   const defaultSecurity = {
-    adminPin: '7540', // Initial PIN for Authority Hridoy until changed
     ownerName: 'হৃদয়',
     role: 'কর্তৃপক্ষ',
     sessionSecret: crypto.randomBytes(32).toString('hex'),
@@ -197,51 +202,70 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true, mode: isProduction ? 'production' : 'development' });
 });
 
-// --- Firebase & Tenant Token Helpers ---
-const ADMIN_GOOGLE_EMAIL = 'hridoyrifat754@gmail.com';
-const firebaseTokenCache = new Map<string, { email: string; emailVerified: boolean; expiresAt: number }>();
-
-function getFirebaseWebApiKey(): string {
-  try {
-    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-      return cfg.apiKey || '';
-    }
-  } catch {}
-  return '';
+// --- Admin PIN, HMAC Token & Tenant Token Helpers ---
+function hasConfiguredServerPin(security: any): boolean {
+  if (process.env.ADMIN_PIN && process.env.ADMIN_PIN.trim()) return true;
+  if (security?.adminPinHash && security?.adminPinSalt) return true;
+  if (security?.adminPin && String(security.adminPin).trim()) return true;
+  return false;
 }
 
-async function verifyFirebaseIdTokenHeader(req: Request): Promise<{ email: string; emailVerified: boolean } | null> {
-  const token = String(req.headers['x-firebase-id-token'] || '').trim();
-  if (!token || token.length < 20) return null;
-
-  const cached = firebaseTokenCache.get(token);
-  if (cached && cached.expiresAt > Date.now()) {
-    return { email: cached.email, emailVerified: cached.emailVerified };
+function verifyServerAdminPin(providedPin: string, security: any): boolean {
+  const clean = String(providedPin || '').trim();
+  if (!clean) return false;
+  if (process.env.ADMIN_PIN && process.env.ADMIN_PIN.trim()) {
+    return timingSafeCompare(clean, process.env.ADMIN_PIN.trim());
   }
+  if (security?.adminPinHash && security?.adminPinSalt) {
+    const computed = hashPinScrypt(clean, String(security.adminPinSalt)).hash;
+    return timingSafeCompare(computed, String(security.adminPinHash));
+  }
+  if (security?.adminPin && String(security.adminPin).trim()) {
+    return timingSafeCompare(clean, String(security.adminPin).trim());
+  }
+  return false;
+}
 
-  const apiKey = getFirebaseWebApiKey();
-  if (!apiKey) return null;
+function timingSafeCompare(a: string, b: string): boolean {
+  const bufA = Buffer.from(String(a), 'utf-8');
+  const bufB = Buffer.from(String(b), 'utf-8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
+function signAdminToken(): string {
+  const security = getSecuritySettings();
+  const exp = Date.now() + 90 * 24 * 60 * 60 * 1000; // 90 days
+  const payload = Buffer.from(JSON.stringify({ role: 'admin', exp })).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', String(security.sessionSecret))
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminToken(rawToken?: string): boolean {
+  const raw = String(rawToken || '').trim();
+  if (!raw || !raw.includes('.')) return false;
+  const [payload, sig] = raw.split('.');
+  if (!payload || !sig) return false;
   try {
-    const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken: token }),
-    });
-    if (!resp.ok) return null;
-    const data: any = await resp.json();
-    const user = Array.isArray(data?.users) ? data.users[0] : null;
-    if (!user || !user.email) return null;
-    const info = {
-      email: String(user.email),
-      emailVerified: Boolean(user.emailVerified),
-    };
-    firebaseTokenCache.set(token, { ...info, expiresAt: Date.now() + 5 * 60 * 1000 });
-    return info;
+    const security = getSecuritySettings();
+    const expected = crypto
+      .createHmac('sha256', String(security.sessionSecret))
+      .update(payload)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return false;
+    }
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'));
+    return Boolean(parsed && parsed.role === 'admin' && typeof parsed.exp === 'number' && parsed.exp > Date.now());
   } catch {
-    return null;
+    return false;
   }
 }
 
@@ -250,7 +274,7 @@ function signTenantToken(roomNo: number): string {
   const exp = Date.now() + 30 * 24 * 60 * 60 * 1000;
   const payload = Buffer.from(JSON.stringify({ roomNo, exp })).toString('base64url');
   const sig = crypto
-    .createHmac('sha256', String(security.sessionSecret || security.adminPin))
+    .createHmac('sha256', String(security.sessionSecret))
     .update(payload)
     .digest('base64url');
   return `${payload}.${sig}`;
@@ -264,7 +288,7 @@ function verifyTenantToken(req: Request): number | null {
   try {
     const security = getSecuritySettings();
     const expected = crypto
-      .createHmac('sha256', String(security.sessionSecret || security.adminPin))
+      .createHmac('sha256', String(security.sessionSecret))
       .update(payload)
       .digest('base64url');
     const sigBuf = Buffer.from(sig);
@@ -287,21 +311,26 @@ function verifyTenantToken(req: Request): number | null {
   }
 }
 
-// Helper to check if request is authenticated as Director Hridoy
+// Helper to check if request is authenticated as Authority Hridoy via PIN or signed adminToken
 async function isOwnerRequestAsync(req: Request, bodyPin?: string): Promise<boolean> {
-  const pinHeader = req.headers['x-admin-pin'] as string;
-  const authHeader = req.headers['authorization'];
-  let bearerPin = '';
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    bearerPin = authHeader.slice(7).trim();
-  }
-  const providedPin = String(pinHeader || bearerPin || bodyPin || '').trim();
-  const security = getSecuritySettings();
-  if (providedPin && providedPin === security.adminPin) {
+  const tokenHeader = String(req.headers['x-admin-token'] || '').trim();
+  if (tokenHeader && verifyAdminToken(tokenHeader)) {
     return true;
   }
-  const fbUser = await verifyFirebaseIdTokenHeader(req);
-  return Boolean(fbUser && fbUser.email === ADMIN_GOOGLE_EMAIL && fbUser.emailVerified);
+
+  const authHeader = req.headers['authorization'];
+  let bearerValue = '';
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    bearerValue = authHeader.slice(7).trim();
+  }
+  if (bearerValue && verifyAdminToken(bearerValue)) {
+    return true;
+  }
+
+  const pinHeader = req.headers['x-admin-pin'] as string;
+  const providedPin = String(pinHeader || bearerValue || bodyPin || '').trim();
+  const security = getSecuritySettings();
+  return verifyServerAdminPin(providedPin, security);
 }
 
 function sanitizeDatabaseForGuest(db: any) {
@@ -560,10 +589,11 @@ app.post('/api/database', async (req: Request, res: Response) => {
 app.post('/api/auth/verify-pin', (req: Request, res: Response) => {
   const { pin } = req.body;
   const security = getSecuritySettings();
-  const isValid = Boolean(pin && pin.trim() === security.adminPin);
+  const isValid = verifyServerAdminPin(String(pin || '').trim(), security);
   res.json({
     valid: isValid,
     isOwner: isValid,
+    needsPinSetup: !hasConfiguredServerPin(security),
     ownerName: security.ownerName || 'হৃদয়',
     role: security.role || 'কর্তৃপক্ষ',
   });
@@ -572,18 +602,56 @@ app.post('/api/auth/verify-pin', (req: Request, res: Response) => {
 app.post('/api/auth/admin-login', (req: Request, res: Response) => {
   const { pin } = req.body;
   const security = getSecuritySettings();
-  if (pin && pin.trim() === security.adminPin) {
+  if (!hasConfiguredServerPin(security)) {
+    return res.status(409).json({
+      success: false,
+      needsPinSetup: true,
+      error: 'প্রথমবার এডমিন পিন সেট করা প্রয়োজন।',
+    });
+  }
+  const cleanPin = String(pin || '').trim();
+  if (verifyServerAdminPin(cleanPin, security)) {
     return res.json({
       success: true,
       role: 'admin',
       name: security.ownerName || 'হৃদয়',
       title: security.role || 'কর্তৃপক্ষ',
-      token: security.adminPin,
+      adminToken: signAdminToken(),
     });
   }
   return res.status(401).json({
     success: false,
     error: 'ভুল পিন কোড! শুধুমাত্র কর্তৃপক্ষ হৃদয় সঠিক পিন দিয়ে এডমিন লগইন করতে পারবেন।',
+  });
+});
+
+app.post('/api/auth/setup-pin', (req: Request, res: Response) => {
+  const { newPin } = req.body;
+  const security = getSecuritySettings();
+  if (hasConfiguredServerPin(security)) {
+    return res.status(409).json({
+      success: false,
+      error: 'এডমিন পিন ইতোমধ্যে সেট করা আছে।',
+    });
+  }
+  const cleanNew = String(newPin || '').trim();
+  if (cleanNew.length < 4) {
+    return res.status(400).json({
+      success: false,
+      error: 'পিন কমপক্ষে ৪ সংখ্যার হতে হবে!',
+    });
+  }
+  const { salt, hash } = hashPinScrypt(cleanNew);
+  security.adminPinHash = hash;
+  security.adminPinSalt = salt;
+  security.lastPinChange = new Date().toISOString();
+  fs.writeFileSync(SECURITY_FILE, JSON.stringify(security, null, 2), 'utf-8');
+  return res.json({
+    success: true,
+    role: 'admin',
+    name: security.ownerName || 'হৃদয়',
+    title: security.role || 'কর্তৃপক্ষ',
+    adminToken: signAdminToken(),
   });
 });
 
@@ -905,26 +973,31 @@ app.post('/api/auth/change-pin', (req: Request, res: Response) => {
   const { currentPin, newPin } = req.body;
   const security = getSecuritySettings();
 
-  if (!currentPin || currentPin.trim() !== security.adminPin) {
+  if (!verifyServerAdminPin(String(currentPin || '').trim(), security)) {
     return res.status(401).json({
       success: false,
       error: 'বর্তমান পিনটি সঠিক নয়!',
     });
   }
 
-  if (!newPin || newPin.trim().length < 4) {
+  const trimmedNew = String(newPin || '').trim();
+  if (trimmedNew.length < 4) {
     return res.status(400).json({
       success: false,
       error: 'নতুন পিন কমপক্ষে ৪ সংখ্যার হতে হবে!',
     });
   }
 
-  security.adminPin = newPin.trim();
+  const { salt, hash } = hashPinScrypt(trimmedNew);
+  delete security.adminPin;
+  security.adminPinHash = hash;
+  security.adminPinSalt = salt;
   security.lastPinChange = new Date().toISOString();
   fs.writeFileSync(SECURITY_FILE, JSON.stringify(security, null, 2), 'utf-8');
 
   res.json({
     success: true,
+    adminToken: signAdminToken(),
     message: 'কর্তৃপক্ষের পিন সফলভাবে পরিবর্তন করা হয়েছে।',
   });
 });
@@ -1006,14 +1079,21 @@ app.get('/sw.js', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
 
   const prodSw = path.join(DIST_DIR, 'sw.js');
-  const devSw = path.join(DEV_DIST_DIR, 'sw.js');
-  if (fs.existsSync(prodSw)) {
+  if (isProduction && fs.existsSync(prodSw)) {
     return res.sendFile(prodSw);
   }
-  if (fs.existsSync(devSw)) {
-    return res.sendFile(devSw);
-  }
-  return res.send(`self.addEventListener('install', () => self.skipWaiting());\nself.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));`);
+  // In dev mode, replace any previously installed broken cache-trapping SW with a clean self-healing worker
+  return res.send(
+    `self.addEventListener('install', () => self.skipWaiting());\n` +
+      `self.addEventListener('activate', (e) => {\n` +
+      `  e.waitUntil((\n` +
+      `    caches.keys()\n` +
+      `      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))\n` +
+      `      .then(() => self.clients.claim())\n` +
+      `      .then(() => self.registration.unregister().catch(() => {}))\n` +
+      `  ));\n` +
+      `});`
+  );
 });
 
 app.get(['/pwa-192x192.png', '/pwa-512x512.png', '/pwa-maskable-512x512.png', '/apple-touch-icon.png', '/icon.svg'], (req: Request, res: Response, next) => {
@@ -1063,13 +1143,20 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    app.use((req, res, next) => {
+      if (req.path === '/' || req.path === '/index.html') {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      }
+      next();
+    });
     app.use(vite.middlewares);
   } else {
     app.use(
       express.static(DIST_DIR, {
         maxAge: '7d',
         setHeaders: (res, filePath) => {
-          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+          const base = path.basename(filePath);
+          if (base === 'index.html' || base === 'sw.js' || base.startsWith('workbox-')) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
             res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -1077,9 +1164,18 @@ async function startServer() {
         },
       })
     );
-    app.get('*', (_req: Request, res: Response) => {
+    app.get('*', (req: Request, res: Response) => {
+      // Never return HTML for missing static assets/chunks (avoids JS MIME errors & boot hang)
+      if (
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/api/') ||
+        req.path.startsWith('/__/') ||
+        /\.(js|mjs|css|map|json|png|jpg|jpeg|svg|ico|webp|woff2?)$/i.test(req.path)
+      ) {
+        return res.status(404).end();
+      }
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      res.sendFile(path.join(DIST_DIR, 'index.html'));
+      return res.sendFile(path.join(DIST_DIR, 'index.html'));
     });
   }
 
