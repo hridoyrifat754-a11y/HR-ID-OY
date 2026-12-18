@@ -688,8 +688,12 @@ export function useCloudSync(
           });
           setIsOwner(true);
           return { success: true, offline: false };
-        } catch {
-          return { success: false, error: 'Firestore-এ পিন সেভ করা যায়নি। পুনরায় চেষ্টা করুন।' };
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            success: false,
+            error: `Firestore-এ পিন সেভ করা যায়নি: ${msg.slice(0, 140)}`,
+          };
         }
       }
 
