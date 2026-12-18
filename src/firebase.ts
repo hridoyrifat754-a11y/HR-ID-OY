@@ -118,7 +118,9 @@ export function handleFirestoreError(
   path: string | null
 ): never {
   const errInfo = logFirestoreError(error, operationType, path);
-  throw new Error(JSON.stringify(errInfo));
+  // Keep auth identifiers and diagnostic metadata out of user-facing error messages.
+  // The detailed error remains available in the browser console for troubleshooting.
+  throw new Error(`Firestore ${operationType} failed at ${path || 'unknown path'}: ${errInfo.error}`);
 }
 
 export function mapFirebaseAuthErrorBn(err: unknown): {
