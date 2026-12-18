@@ -770,7 +770,13 @@ export function useCloudSync(
             remoteCfg = await fetchAdminPinConfigFromFirestore();
             setCloudPinConfig(remoteCfg);
             if (remoteCfg) writeLocalPinConfig(remoteCfg);
-          } catch {}
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            return {
+              success: false,
+              error: `ক্লাউড PIN যাচাই করা যায়নি। ইন্টারনেট/Firestore অনুমতি পরীক্ষা করে আবার চেষ্টা করুন। ${message.slice(0, 100)}`,
+            };
+          }
         }
 
         if (remoteCfg) {
@@ -815,18 +821,15 @@ export function useCloudSync(
           } catch {}
         }
 
-        const localCfg = readLocalPinConfig();
-        if (localCfg) {
-          const validLocal = await verifyPinAgainstConfig(cleanPin, localCfg);
-          if (validLocal) {
-            if (navigator.onLine) {
-              const savedCfg = await saveAdminPinConfigToFirestore(cleanPin, auth.currentUser.uid).catch(() => localCfg);
-              setCloudPinConfig(savedCfg);
-              writeLocalPinConfig(savedCfg);
-            }
-            return completeAdminSuccess(!navigator.onLine);
+        // A cached PIN may be used only while genuinely offline.
+        // Online login must never succeed from stale local data when cloud PIN is missing.
+        if (!navigator.onLine) {
+          const localCfg = readLocalPinConfig();
+          if (localCfg) {
+            const validLocal = await verifyPinAgainstConfig(cleanPin, localCfg);
+            if (validLocal) return completeAdminSuccess(true);
+            return { success: false, error: 'ভুল পিন কোড! সঠিক এডমিন পিন দিন।' };
           }
-          return { success: false, error: 'ভুল পিন কোড! সঠিক এডমিন পিন দিন।' };
         }
 
         return {
