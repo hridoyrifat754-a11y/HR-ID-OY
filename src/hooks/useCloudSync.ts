@@ -646,14 +646,27 @@ export function useCloudSync(
           error: `শুধুমাত্র কর্তৃপক্ষের অনুমোদিত Google অ্যাকাউন্ট (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন ক্লাউড সংযোগ করা যাবে।`,
         };
       }
+      // Google authentication alone does not prove Firestore access.
+      // Read the cloud PIN document before reporting a successful cloud connection.
       setFirebaseUser(user);
       setIsFirebaseAdmin(true);
-      setFirebaseConnected(true);
+      setFirebaseConnected(false);
       setSyncError(null);
-      const cfg = await fetchAdminPinConfigFromFirestore().catch(() => readLocalPinConfig());
-      setCloudPinConfig(cfg ?? null);
-      if (cfg) writeLocalPinConfig(cfg);
-      return { success: true, needsPinSetup: !cfg };
+      try {
+        const cfg = await fetchAdminPinConfigFromFirestore();
+        setCloudPinConfig(cfg ?? null);
+        if (cfg) writeLocalPinConfig(cfg);
+        setFirebaseConnected(true);
+        return { success: true, needsPinSetup: !cfg };
+      } catch (firestoreError: unknown) {
+        setFirebaseConnected(false);
+        const detail = firestoreError instanceof Error ? firestoreError.message : String(firestoreError);
+        setSyncError('Google লগইন হয়েছে, কিন্তু Firestore-এ প্রবেশ করা যাচ্ছে না।');
+        return {
+          success: false,
+          error: `Google লগইন হয়েছে, কিন্তু Firestore যাচাই ব্যর্থ: ${detail.slice(0, 160)}`,
+        };
+      }
     } catch (err: unknown) {
       const mapped = mapFirebaseAuthErrorBn(err);
       return {
@@ -674,8 +687,15 @@ export function useCloudSync(
       if (isFirebaseAdmin && auth.currentUser) {
         try {
           const cfg = await saveAdminPinConfigToFirestore(cleanPin, auth.currentUser.uid);
-          setCloudPinConfig(cfg);
-          writeLocalPinConfig(cfg);
+          // Confirm the document can be read back from the server before unlocking admin mode.
+          const savedCfg = await fetchAdminPinConfigFromFirestore();
+          if (!savedCfg || savedCfg.pinSalt !== cfg.pinSalt || savedCfg.pinHash !== cfg.pinHash) {
+            throw new Error('PIN cloud verification failed. Firestore থেকে সংরক্ষিত PIN যাচাই করা যায়নি।');
+          }
+          setCloudPinConfig(savedCfg);
+          setFirebaseConnected(true);
+          setSyncError(null);
+          writeLocalPinConfig(savedCfg);
           setAdminPin(cleanPin);
           try {
             localStorage.removeItem(TENANT_TOKEN_STORAGE_KEY);
