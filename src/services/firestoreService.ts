@@ -560,7 +560,10 @@ export async function verifyAdminAccount(user: User | null): Promise<boolean> {
         }
       }
     } catch (error) {
+      // Fail closed: never treat a Google email match as Admin authorization
+      // when the Firestore admin record could not be verified or written.
       logFirestoreError(error, OperationType.WRITE, adminPath);
+      return false;
     }
     return true;
   })();
