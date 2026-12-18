@@ -326,10 +326,10 @@ export function useCloudSync(
           setTenantCloudProfile(profile);
         }
       } catch {
-        setIsFirebaseAdmin(
-          (user.email || '').trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase() &&
-            Boolean(user.emailVerified || user.providerData?.some((p) => p.providerId === 'google.com'))
-        );
+        // Fail closed: a matching email/provider alone is not enough.
+        // Admin access requires successful Firestore-backed verification.
+        setIsFirebaseAdmin(false);
+        setFirebaseConnected(false);
       } finally {
         setFirebaseAuthReady(true);
       }
