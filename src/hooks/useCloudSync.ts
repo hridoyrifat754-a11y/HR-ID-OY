@@ -14,7 +14,6 @@ import {
   LegacyMigrationResult,
   TenantUserProfile,
   checkAndMigrateLegacyToFirestore,
-  clearAllFirestoreTransactionalDocs,
   deleteBillFromFirestore,
   deleteSharedMeterFromFirestore,
   fetchAdminPinConfigFromFirestore,
@@ -1309,7 +1308,7 @@ export function useCloudSync(
           } else if (g?.type === 'settings') {
             await saveBuildingSettingsToFirestore(g.settings);
           } else if (g?.type === 'reset-all') {
-            await clearAllFirestoreTransactionalDocs();
+            // Preserve existing cloud records: reset/sync must never bulk-delete Firestore collections.
             await syncFullDatabaseToFirestore(dbWithTimestamp);
           } else {
             await syncFullDatabaseToFirestore(dbWithTimestamp);
@@ -1355,7 +1354,7 @@ export function useCloudSync(
           return { success: false, error: 'Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।' };
         }
         updatePendingCount((c) => c + 1);
-        return { success: true, error: msg || 'ক্লাউড সিঙ্ক অপেক্ষমাণ রয়েছে।' };
+        return { success: false, error: msg || 'ক্লাউড সিঙ্ক ব্যর্থ হয়েছে; পরিবর্তনগুলো স্থানীয়ভাবে সংরক্ষিত আছে।' };
       } finally {
         setIsSyncing(false);
         isSavingRef.current = false;
