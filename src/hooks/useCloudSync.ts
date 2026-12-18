@@ -709,10 +709,12 @@ export function useCloudSync(
           setIsOwner(true);
           return { success: true, offline: false };
         } catch (err: unknown) {
+          setFirebaseConnected(false);
           const msg = err instanceof Error ? err.message : String(err);
+          setSyncError('Firestore-এ PIN সংরক্ষণ বা যাচাই করা যায়নি।');
           return {
             success: false,
-            error: `Firestore-এ পিন সেভ করা যায়নি: ${msg.slice(0, 140)}`,
+            error: `Firestore-এ পিন সেভ/যাচাই করা যায়নি: ${msg.slice(0, 140)}`,
           };
         }
       }
