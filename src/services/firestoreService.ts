@@ -411,11 +411,38 @@ export async function verifyPinAgainstConfig(pin: string, config: AdminPinConfig
 
 export async function fetchAdminPinConfigFromFirestore(): Promise<AdminPinConfigDoc | null> {
   const path = `adminConfig/${ADMIN_PIN_CONFIG_DOC_ID}`;
+  const ref = doc(db, 'adminConfig', ADMIN_PIN_CONFIG_DOC_ID);
+  const readOnce = async () => {
+    try {
+      return await getDocFromServer(ref);
+    } catch (serverErr: unknown) {
+      const m = serverErr instanceof Error ? serverErr.message.toLowerCase() : String(serverErr).toLowerCase();
+      if (m.includes('permission') || m.includes('insufficient')) {
+        throw serverErr;
+      }
+      return await getDoc(ref);
+    }
+  };
+
   try {
-    const snap = await getDoc(doc(db, 'adminConfig', ADMIN_PIN_CONFIG_DOC_ID));
+    if (auth.currentUser) {
+      await auth.currentUser.getIdToken();
+    }
+    const snap = await readOnce();
     if (!snap.exists()) return null;
     return snap.data() as AdminPinConfigDoc;
-  } catch (error) {
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if ((msg.includes('permission') || msg.includes('insufficient')) && auth.currentUser) {
+      try {
+        await auth.currentUser.getIdToken(true);
+        const retrySnap = await readOnce();
+        if (!retrySnap.exists()) return null;
+        return retrySnap.data() as AdminPinConfigDoc;
+      } catch (retryErr) {
+        handleFirestoreError(retryErr, OperationType.GET, path);
+      }
+    }
     handleFirestoreError(error, OperationType.GET, path);
   }
 }
@@ -426,10 +453,24 @@ export async function saveAdminPinConfigToFirestore(
 ): Promise<AdminPinConfigDoc> {
   const path = `adminConfig/${ADMIN_PIN_CONFIG_DOC_ID}`;
   const payload = await createSaltedPinConfig(pin, updatedByUid);
+  const ref = doc(db, 'adminConfig', ADMIN_PIN_CONFIG_DOC_ID);
   try {
-    await setDoc(doc(db, 'adminConfig', ADMIN_PIN_CONFIG_DOC_ID), payload);
+    if (auth.currentUser) {
+      await auth.currentUser.getIdToken();
+    }
+    await setDoc(ref, payload);
     return payload;
-  } catch (error) {
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if ((msg.includes('permission') || msg.includes('insufficient')) && auth.currentUser) {
+      try {
+        await auth.currentUser.getIdToken(true);
+        await setDoc(ref, payload);
+        return payload;
+      } catch (retryErr) {
+        handleFirestoreError(retryErr, OperationType.WRITE, path);
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

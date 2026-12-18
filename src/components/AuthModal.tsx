@@ -231,7 +231,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setShowPinSetupMode(false);
       setWelcomeSuccess({
         name: 'হৃদয় (এডমিন)',
-        subtitle: 'Firestore Online Cloud Sync সক্রিয় হয়েছে',
+        subtitle: res.offline
+          ? 'নিরাপদ এনক্রিপ্টেড পিন সেট হয়েছে (ক্লাউড সিঙ্ক অপেক্ষমাণ)'
+          : 'Firestore Online Cloud Sync সক্রিয় হয়েছে',
         offline: res.offline,
       });
     } else {
@@ -779,18 +781,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                           <Key className="w-4 h-4" />
                           <span>{loading ? 'সংরক্ষণ হচ্ছে...' : 'পিন সেট করে প্রবেশ করুন'}</span>
                         </button>
-                        {hasCloudPinConfigured !== false && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowPinSetupMode(false);
-                              setErrorMsg('');
-                            }}
-                            className="px-3 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold"
-                          >
-                            পিন লগইন
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowPinSetupMode(false);
+                            setErrorMsg('');
+                          }}
+                          className="px-3 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold shrink-0"
+                        >
+                          পিন লগইন
+                        </button>
                       </div>
                     </form>
                   ) : (
@@ -838,6 +838,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         <Unlock className="w-4 h-4" />
                         <span>{loading ? 'যাচাই করা হচ্ছে...' : 'পিন দিয়ে এডমিন লগইন করুন'}</span>
                       </button>
+
+                      {isFirebaseAdmin && onSetupAdminPin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowPinSetupMode(true);
+                            setErrorMsg('');
+                          }}
+                          className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[11px] font-semibold transition-colors flex items-center justify-center gap-1.5"
+                        >
+                          <Key className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>প্রথমবার / নতুন এডমিন গোপন পিন সেট করুন</span>
+                        </button>
+                      )}
                     </form>
                   )}
                 </div>
