@@ -167,7 +167,7 @@ export function sanitizeSharedMeterPayload(rec: JointMeterRecord) {
   return {
     id: safeId(rec.id, `shared-${Date.now()}`),
     groupIndex: safeInt(rec.groupIndex, 1, 50, 1),
-    groupName: clampStr(rec.groupName || 'ডাইনিং সাব-মিটার', 120),
+    groupName: clampStr(rec.groupName || 'ডাইনিং সাবমিটার', 120),
     rooms,
     month: safeMonth(rec.month),
     prev: safeNum(rec.prev, 0),
