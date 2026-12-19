@@ -103,7 +103,7 @@ export const Header: React.FC<HeaderProps> = ({
                 : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
             }`}
           >
-            ডাইনিং সাব-মিটার
+            ডাইনিং সাবমিটার
           </button>
 
           <button
