@@ -81,13 +81,19 @@
 
         function handleBootFailure(reason) {
           if (window.__ALAM_KHAN_MOUNTED__) return;
-          // Keep the active Service Worker and caches; offer recovery only on demand.
+          try {
+            if (sessionStorage.getItem(HEAL_KEY) !== '1') {
+              sessionStorage.setItem(HEAL_KEY, '1');
+              window.__akClearSwAndReload();
+              return;
+            }
+          } catch (e) {}
           var statusEl = document.getElementById('ak-boot-status');
           var barEl = document.getElementById('ak-boot-bar');
           var actionsEl = document.getElementById('ak-boot-actions');
           if (statusEl) {
             statusEl.style.color = '#b91c1c';
-            statusEl.textContent = reason || 'অ্যাপ চালু হতে বিলম্ব হচ্ছে। ইন্টারনেট সংযোগ পরীক্ষা করুন। প্রয়োজন হলে নিচের বোতাম দিয়ে অ্যাপের পুরোনো ক্যাশ পরিষ্কার করে পুনরায় চালু করুন।';
+            statusEl.textContent = reason || 'অ্যাপ চালু হতে বিলম্ব হচ্ছে। আপনার সংরক্ষিত তথ্য নিরাপদ রয়েছে — নিচের বোতামে চাপ দিয়ে পুনরায় চালু করুন।';
           }
           if (barEl) barEl.style.display = 'none';
           if (actionsEl) actionsEl.style.display = 'block';

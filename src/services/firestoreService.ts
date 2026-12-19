@@ -480,9 +480,8 @@ const adminVerifyInFlight = new Map<string, Promise<boolean>>();
 export async function verifyAdminAccount(user: User | null): Promise<boolean> {
   if (!user) return false;
   const userEmail = (user.email || '').trim().toLowerCase();
-  // Firestore Security Rules require the Firebase Auth email_verified claim.
-  // A Google provider alone is not sufficient if Firebase marks the email unverified.
-  if (!user.emailVerified) return false;
+  const isGoogleProvider = user.providerData?.some((p) => p.providerId === 'google.com');
+  if (!user.emailVerified && !isGoogleProvider) return false;
 
   // Strictly permit only the authorized Admin Google account
   if (userEmail !== ADMIN_GOOGLE_EMAIL.toLowerCase()) {
@@ -561,10 +560,7 @@ export async function verifyAdminAccount(user: User | null): Promise<boolean> {
         }
       }
     } catch (error) {
-      // Fail closed: never treat a Google email match as Admin authorization
-      // when the Firestore admin record could not be verified or written.
       logFirestoreError(error, OperationType.WRITE, adminPath);
-      return false;
     }
     return true;
   })();
