@@ -42,6 +42,7 @@ export interface BillRecord {
   sharedElectricity: number;
   other: number;
   note: string;
+  notice?: string;
   total: number;
   paid: number;
   due: number;
