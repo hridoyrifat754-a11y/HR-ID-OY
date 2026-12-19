@@ -174,20 +174,20 @@ export const JointMeterManager: React.FC<JointMeterManagerProps> = ({
       <div className="bg-gradient-to-r from-amber-50 via-orange-50/60 to-sky-50 border border-amber-200 rounded-xl p-4 text-xs space-y-2">
         <div className="font-bold text-amber-950 flex items-center gap-2">
           <Zap className="w-4 h-4 text-amber-600 shrink-0" />
-          <span>বিল্ডিং ডাইনিং ও ইউনিট সাব-মিটার কাঠামো ({formatNum(JOINT_GROUPS.length, useBn)}টি ডাইনিং সাব-মিটার)</span>
+          <span>বিল্ডিং ডাইনিং ও ইউনিট সাব-মিটার কাঠামো ({formatNum(JOINT_GROUPS.length, useBn)}টি ডাইনিং সাবমিটার)</span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px] text-slate-700">
           <div className="bg-white/90 border border-amber-200/80 rounded-lg px-3 py-2">
             <span className="font-bold text-slate-900 block">২য় তলা ডাইনিং (রুম ১–২):</span>
-            <span>১টি ডাইনিং সাব-মিটার · ২ রুমে সমান ভাগ</span>
+            <span>১টি ডাইনিং সাবমিটার · ২ রুমে সমান ভাগ</span>
           </div>
           <div className="bg-white/90 border border-amber-200/80 rounded-lg px-3 py-2">
             <span className="font-bold text-slate-900 block">২য় তলা ডাইনিং (রুম ৩–৪–৫):</span>
-            <span>১টি ডাইনিং সাব-মিটার · ৩ রুমে সমান ভাগ</span>
+            <span>১টি ডাইনিং সাবমিটার · ৩ রুমে সমান ভাগ</span>
           </div>
           <div className="bg-white/90 border border-amber-200/80 rounded-lg px-3 py-2">
             <span className="font-bold text-slate-900 block">৩য় তলা ডাইনিং (রুম ৬–৭):</span>
-            <span>১টি ডাইনিং সাব-মিটার · ২ রুমে সমান ভাগ</span>
+            <span>১টি ডাইনিং সাবমিটার · ২ রুমে সমান ভাগ</span>
           </div>
           <div className="bg-white/90 border border-indigo-200/80 rounded-lg px-3 py-2">
             <span className="font-bold text-indigo-950 block">প্রতি জোড়া ইউনিট (৯–৩২ ও ৩৪–৩৫):</span>
@@ -202,11 +202,11 @@ export const JointMeterManager: React.FC<JointMeterManagerProps> = ({
           <div className="flex items-center gap-2.5">
             <Zap className="w-5 h-5 text-amber-400" />
             <h3 className="font-bold text-base">
-              {editingId ? 'ডাইনিং সাব-মিটার রিডিং সম্পাদনা' : 'ডাইনিং সাব-মিটার রিডিং এন্ট্রি'}
+              {editingId ? 'ডাইনিং সাবমিটার রিডিং সম্পাদনা' : 'ডাইনিং সাবমিটার রিডিং এন্ট্রি'}
             </h3>
           </div>
           <span className="text-xs text-slate-300">
-            রুম ১–২, ৩–৪–৫, ৬–৭, ৩৪–৩৫ এবং প্রতি জোড়া ইউনিটের ডাইনিং সাব-মিটার
+            রুম ১–২, ৩–৪–৫, ৬–৭, ৩৪–৩৫ এবং প্রতি জোড়া ইউনিটের ডাইনিং সাবমিটার
           </span>
         </div>
 
@@ -375,7 +375,7 @@ export const JointMeterManager: React.FC<JointMeterManagerProps> = ({
         <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h3 className="font-bold text-sm sm:text-base text-slate-900">
-              ডাইনিং সাব-মিটার রেজিস্টার ({formatNum(filteredShared.length, useBn)}টি রেকর্ড)
+              ডাইনিং সাবমিটার রেজিস্টার ({formatNum(filteredShared.length, useBn)}টি রেকর্ড)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               এই হিসাব সংশ্লিষ্ট রুমের মাসিক বিলে স্বয়ংক্রিয়ভাবে সমানভাবে যোগ হবে
@@ -415,7 +415,7 @@ export const JointMeterManager: React.FC<JointMeterManagerProps> = ({
               {filteredShared.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="py-8 text-center text-slate-500">
-                    কোনো ডাইনিং সাব-মিটারের রেকর্ড পাওয়া যায়নি। উপরের ফরম থেকে রিডিং এন্ট্রি করুন।
+                    কোনো ডাইনিং সাবমিটারের রেকর্ড পাওয়া যায়নি। উপরের ফরম থেকে রিডিং এন্ট্রি করুন।
                   </td>
                 </tr>
               ) : (

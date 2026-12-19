@@ -127,8 +127,7 @@ ${settings.buildingName} · ${settings.buildingAddress}
 ২. নিজস্ব বিদ্যুৎ (${formatNum(bill.units, useBn)} ইউনিট @ ${formatCurrency(bill.rate, useBn)}): ${formatCurrency(bill.electricityCost, useBn)}
    [আগের রিডিং: ${formatNum(bill.prev, useBn)} | বর্তমান: ${formatNum(bill.now, useBn)}]
 ৩. ডাইনিং মিটার ভাগ: ${formatCurrency(bill.sharedElectricity, useBn)}${diningDetails ? `\n${diningDetails}` : ''}
-${bill.other > 0 ? `৪. অন্যান্য (${bill.note || 'সার্ভিস চার্জ'}): ${formatCurrency(bill.other, useBn)}\n` : bill.note ? `নোটিশ: ${bill.note}\n` : ''}
-------------------------------------
+${bill.other > 0 ? `৪. অন্যান্য (${bill.note || 'সার্ভিস চার্জ'}): ${formatCurrency(bill.other, useBn)}\n` : ''}${(bill.notice || (bill.other <= 0 ? bill.note : '')).trim() ? `নোটিশ: ${bill.notice || bill.note}\n` : ''}\n------------------------------------
 *সর্বমোট বিল: ${formatCurrency(bill.total, useBn)}*
 ------------------------------------
 ধন্যবাদান্তে,
@@ -348,7 +347,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
               <tr>
                 <td className="py-1.5 px-2 text-left font-mono">{formatNum(3, useBn)}</td>
                 <td className="py-1.5 px-2">
-                  <div className="font-medium">ডাইনিং সাব-মিটার ভাগ</div>
+                  <div className="font-medium">ডাইনিং সাবমিটার ভাগ</div>
                   {matchingShared.length > 0 ? (
                     <div className="mt-0.5 space-y-0.5 text-[9.5px] sm:text-[10px] text-slate-600 leading-snug">
                       {matchingShared.map((rec) => {
@@ -412,11 +411,11 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
             </tfoot>
           </table>
 
-          {/* Optional Tenant Notice when present without Other charge */}
-          {bill.other <= 0 && bill.note && bill.note.trim() && (
+          {/* Optional tenant notice, independent of other-charge description */}
+          {(bill.notice || (bill.other <= 0 ? bill.note : '')).trim() && (
             <div className="mt-2 text-[10.5px] text-slate-700 bg-amber-50/70 px-2 py-1.5 rounded border border-amber-200">
               <strong className="text-slate-900">নোটিশ: </strong>
-              <span>{bill.note}</span>
+              <span>{bill.notice || bill.note}</span>
             </div>
           )}
 

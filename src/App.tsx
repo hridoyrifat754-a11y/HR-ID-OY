@@ -785,7 +785,7 @@ export default function App() {
         }
         return { ...prev, shared: newShared };
       },
-      'ডাইনিং সাব-মিটার রিডিং',
+      'ডাইনিং সাবমিটার রিডিং',
       { type: 'shared', record }
     );
   };
