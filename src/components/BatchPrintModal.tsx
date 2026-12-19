@@ -623,10 +623,10 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                           </div>
 
                           <div>
-                            {bill.other <= 0 && bill.note && bill.note.trim() && (
-                              <div className="mt-1 text-[9.5px] text-slate-700 bg-amber-50/70 px-1.5 py-0.5 rounded border border-amber-200 truncate">
+                            {(bill.notice || (bill.other <= 0 ? bill.note : '')).trim() && (
+                              <div className="mt-1 text-[9.5px] text-slate-700 bg-amber-50/70 px-1.5 py-1 rounded border border-amber-200 whitespace-pre-wrap break-words">
                                 <strong>নোটিশ: </strong>
-                                <span>{bill.note}</span>
+                                <span>{bill.notice || bill.note}</span>
                               </div>
                             )}
                             <div className="mt-1.5 text-[10px] text-slate-600 bg-slate-50 px-1.5 py-1 rounded border border-slate-200 truncate">
