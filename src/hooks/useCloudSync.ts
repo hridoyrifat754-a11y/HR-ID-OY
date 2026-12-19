@@ -14,7 +14,6 @@ import {
   LegacyMigrationResult,
   TenantUserProfile,
   checkAndMigrateLegacyToFirestore,
-  clearAllFirestoreTransactionalDocs,
   deleteBillFromFirestore,
   deleteSharedMeterFromFirestore,
   fetchAdminPinConfigFromFirestore,
@@ -326,10 +325,10 @@ export function useCloudSync(
           setTenantCloudProfile(profile);
         }
       } catch {
-        setIsFirebaseAdmin(
-          (user.email || '').trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase() &&
-            Boolean(user.emailVerified || user.providerData?.some((p) => p.providerId === 'google.com'))
-        );
+        // Fail closed: a matching email/provider alone is not enough.
+        // Admin access requires successful Firestore-backed verification.
+        setIsFirebaseAdmin(false);
+        setFirebaseConnected(false);
       } finally {
         setFirebaseAuthReady(true);
       }
@@ -646,14 +645,27 @@ export function useCloudSync(
           error: `শুধুমাত্র কর্তৃপক্ষের অনুমোদিত Google অ্যাকাউন্ট (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন ক্লাউড সংযোগ করা যাবে।`,
         };
       }
+      // Google authentication alone does not prove Firestore access.
+      // Read the cloud PIN document before reporting a successful cloud connection.
       setFirebaseUser(user);
       setIsFirebaseAdmin(true);
-      setFirebaseConnected(true);
+      setFirebaseConnected(false);
       setSyncError(null);
-      const cfg = await fetchAdminPinConfigFromFirestore().catch(() => readLocalPinConfig());
-      setCloudPinConfig(cfg ?? null);
-      if (cfg) writeLocalPinConfig(cfg);
-      return { success: true, needsPinSetup: !cfg };
+      try {
+        const cfg = await fetchAdminPinConfigFromFirestore();
+        setCloudPinConfig(cfg ?? null);
+        if (cfg) writeLocalPinConfig(cfg);
+        setFirebaseConnected(true);
+        return { success: true, needsPinSetup: !cfg };
+      } catch (firestoreError: unknown) {
+        setFirebaseConnected(false);
+        const detail = firestoreError instanceof Error ? firestoreError.message : String(firestoreError);
+        setSyncError('Google লগইন হয়েছে, কিন্তু Firestore-এ প্রবেশ করা যাচ্ছে না।');
+        return {
+          success: false,
+          error: `Google লগইন হয়েছে, কিন্তু Firestore যাচাই ব্যর্থ: ${detail.slice(0, 160)}`,
+        };
+      }
     } catch (err: unknown) {
       const mapped = mapFirebaseAuthErrorBn(err);
       return {
@@ -674,8 +686,15 @@ export function useCloudSync(
       if (isFirebaseAdmin && auth.currentUser) {
         try {
           const cfg = await saveAdminPinConfigToFirestore(cleanPin, auth.currentUser.uid);
-          setCloudPinConfig(cfg);
-          writeLocalPinConfig(cfg);
+          // Confirm the document can be read back from the server before unlocking admin mode.
+          const savedCfg = await fetchAdminPinConfigFromFirestore();
+          if (!savedCfg || savedCfg.pinSalt !== cfg.pinSalt || savedCfg.pinHash !== cfg.pinHash) {
+            throw new Error('PIN cloud verification failed. Firestore থেকে সংরক্ষিত PIN যাচাই করা যায়নি।');
+          }
+          setCloudPinConfig(savedCfg);
+          setFirebaseConnected(true);
+          setSyncError(null);
+          writeLocalPinConfig(savedCfg);
           setAdminPin(cleanPin);
           try {
             localStorage.removeItem(TENANT_TOKEN_STORAGE_KEY);
@@ -689,10 +708,12 @@ export function useCloudSync(
           setIsOwner(true);
           return { success: true, offline: false };
         } catch (err: unknown) {
+          setFirebaseConnected(false);
           const msg = err instanceof Error ? err.message : String(err);
+          setSyncError('Firestore-এ PIN সংরক্ষণ বা যাচাই করা যায়নি।');
           return {
             success: false,
-            error: `Firestore-এ পিন সেভ করা যায়নি: ${msg.slice(0, 140)}`,
+            error: `Firestore-এ পিন সেভ/যাচাই করা যায়নি: ${msg.slice(0, 140)}`,
           };
         }
       }
@@ -770,7 +791,13 @@ export function useCloudSync(
             remoteCfg = await fetchAdminPinConfigFromFirestore();
             setCloudPinConfig(remoteCfg);
             if (remoteCfg) writeLocalPinConfig(remoteCfg);
-          } catch {}
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            return {
+              success: false,
+              error: `ক্লাউড PIN যাচাই করা যায়নি। ইন্টারনেট/Firestore অনুমতি পরীক্ষা করে আবার চেষ্টা করুন। ${message.slice(0, 100)}`,
+            };
+          }
         }
 
         if (remoteCfg) {
@@ -815,18 +842,15 @@ export function useCloudSync(
           } catch {}
         }
 
-        const localCfg = readLocalPinConfig();
-        if (localCfg) {
-          const validLocal = await verifyPinAgainstConfig(cleanPin, localCfg);
-          if (validLocal) {
-            if (navigator.onLine) {
-              const savedCfg = await saveAdminPinConfigToFirestore(cleanPin, auth.currentUser.uid).catch(() => localCfg);
-              setCloudPinConfig(savedCfg);
-              writeLocalPinConfig(savedCfg);
-            }
-            return completeAdminSuccess(!navigator.onLine);
+        // A cached PIN may be used only while genuinely offline.
+        // Online login must never succeed from stale local data when cloud PIN is missing.
+        if (!navigator.onLine) {
+          const localCfg = readLocalPinConfig();
+          if (localCfg) {
+            const validLocal = await verifyPinAgainstConfig(cleanPin, localCfg);
+            if (validLocal) return completeAdminSuccess(true);
+            return { success: false, error: 'ভুল পিন কোড! সঠিক এডমিন পিন দিন।' };
           }
-          return { success: false, error: 'ভুল পিন কোড! সঠিক এডমিন পিন দিন।' };
         }
 
         return {
@@ -1284,7 +1308,7 @@ export function useCloudSync(
           } else if (g?.type === 'settings') {
             await saveBuildingSettingsToFirestore(g.settings);
           } else if (g?.type === 'reset-all') {
-            await clearAllFirestoreTransactionalDocs();
+            // Preserve existing cloud records: reset/sync must never bulk-delete Firestore collections.
             await syncFullDatabaseToFirestore(dbWithTimestamp);
           } else {
             await syncFullDatabaseToFirestore(dbWithTimestamp);
@@ -1330,7 +1354,7 @@ export function useCloudSync(
           return { success: false, error: 'Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।' };
         }
         updatePendingCount((c) => c + 1);
-        return { success: true, error: msg || 'ক্লাউড সিঙ্ক অপেক্ষমাণ রয়েছে।' };
+        return { success: false, error: msg || 'ক্লাউড সিঙ্ক ব্যর্থ হয়েছে; পরিবর্তনগুলো স্থানীয়ভাবে সংরক্ষিত আছে।' };
       } finally {
         setIsSyncing(false);
         isSavingRef.current = false;
