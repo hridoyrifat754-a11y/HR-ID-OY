@@ -74,17 +74,16 @@ export interface RoomUnitGroup {
 }
 
 export const ROOM_UNIT_GROUPS: RoomUnitGroup[] = [
-  // সিঙ্গেল রুমসমূহ (১, ২, ৩, ৪, ৫, ৬, ৭, ৮, ৩৩)
+  { id: 'unit-7-8', label: '৭–৮ ইউনিট/জোড়া', shortLabel: 'জোড়া ৭–৮', type: 'unit', rooms: [7, 8], floor: 3 },
+  // সিঙ্গেল রুমসমূহ (১, ২, ৩, ৪, ৫, ৬, ৩৩)
   { id: 'single-1', label: '১ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [1], floor: 2 },
   { id: 'single-2', label: '২ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [2], floor: 2 },
   { id: 'single-3', label: '৩ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [3], floor: 2 },
   { id: 'single-4', label: '৪ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [4], floor: 2 },
   { id: 'single-5', label: '৫ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [5], floor: 2 },
   { id: 'single-6', label: '৬ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [6], floor: 3 },
-  { id: 'single-7', label: '৭ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [7], floor: 3 },
-  { id: 'single-8', label: '৮ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [8], floor: 3 },
   { id: 'single-33', label: '৩৩ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [33], floor: 7 },
-  // ইউনিট / জোড়া রুমসমূহ (৯–১০ থেকে ৩১–৩২)
+  // ইউনিট / জোড়া রুমসমূহ (৭–৮ থেকে ৩১–৩২)
   { id: 'unit-9-10', label: '৯–১০ ইউনিট/জোড়া', shortLabel: 'জোড়া ৯–১০', type: 'unit', rooms: [9, 10], floor: 4 },
   { id: 'unit-11-12', label: '১১–১২ ইউনিট/জোড়া', shortLabel: 'জোড়া ১১–১২', type: 'unit', rooms: [11, 12], floor: 4 },
   { id: 'unit-13-14', label: '১৩–১৪ ইউনিট/জোড়া', shortLabel: 'জোড়া ১৩–১৪', type: 'unit', rooms: [13, 14], floor: 4 },
