@@ -201,6 +201,7 @@ export function sanitizeBillPayload(bill: BillRecord, tenantUid?: string) {
     sharedElectricity: safeNum(bill.sharedElectricity, 0),
     other: safeNum(bill.other, 0),
     note: clampStr(bill.note || '', 200),
+    notice: clampStr(bill.notice || '', 500),
     total: safeNum(bill.total, 0),
     paid: safeNum(bill.paid, 0),
     due: safeNum(bill.due, 0),
