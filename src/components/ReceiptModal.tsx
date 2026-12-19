@@ -347,7 +347,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
               <tr>
                 <td className="py-1.5 px-2 text-left font-mono">{formatNum(3, useBn)}</td>
                 <td className="py-1.5 px-2">
-                  <div className="font-medium">ডাইনিং সাব-মিটার ভাগ</div>
+                  <div className="font-medium">ডাইনিং সাবমিটার ভাগ</div>
                   {matchingShared.length > 0 ? (
                     <div className="mt-0.5 space-y-0.5 text-[9.5px] sm:text-[10px] text-slate-600 leading-snug">
                       {matchingShared.map((rec) => {
