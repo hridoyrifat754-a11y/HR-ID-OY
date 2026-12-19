@@ -411,7 +411,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
             </tfoot>
           </table>
 
-          {/* Optional Tenant Notice when present without Other charge */}
+          {/* Optional tenant notice, independent of other-charge description */}
           {(bill.notice || (bill.other <= 0 ? bill.note : '')).trim() && (
             <div className="mt-2 text-[10.5px] text-slate-700 bg-amber-50/70 px-2 py-1.5 rounded border border-amber-200">
               <strong className="text-slate-900">নোটিশ: </strong>
