@@ -668,9 +668,15 @@ export function useCloudSync(
       }
     } catch (err: unknown) {
       const mapped = mapFirebaseAuthErrorBn(err);
+      const detail = err instanceof Error ? err.message : String(err);
+      const rawCode =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: string }).code || mapped.code || 'unknown')
+          : mapped.code || 'unknown';
+      console.error('Admin Google sign-in diagnostic:', { code: rawCode, message: detail });
       return {
         success: false,
-        error: mapped.message,
+        error: `${mapped.message} বিস্তারিত: ${detail.slice(0, 220)}`,
       };
     }
   }, []);
