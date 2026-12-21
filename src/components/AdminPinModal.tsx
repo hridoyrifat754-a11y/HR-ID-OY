@@ -30,18 +30,24 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    setSuccessMsg('');
     setLoading(true);
 
-    const ok = await verifyPin(pinInput);
-    setLoading(false);
-    if (ok) {
-      setSuccessMsg('কর্তৃপক্ষ হৃদয় হিসেবে সফলভাবে আনলক হয়েছে!');
-      setTimeout(() => {
-        onUnlockSuccess();
-        onClose();
-      }, 700);
-    } else {
-      setErrorMsg('ভুল পিন কোড! শুধুমাত্র অনুমোদিত কর্তৃপক্ষ হৃদয় এই পিন দিয়ে অ্যাক্সেস করতে পারবেন।');
+    try {
+      const ok = await verifyPin(pinInput);
+      if (ok) {
+        setSuccessMsg('কর্তৃপক্ষ হৃদয় হিসেবে সফলভাবে আনলক হয়েছে!');
+        setTimeout(() => {
+          onUnlockSuccess();
+          onClose();
+        }, 700);
+      } else {
+        setErrorMsg('ভুল পিন কোড! শুধুমাত্র অনুমোদিত কর্তৃপক্ষ হৃদয় এই পিন দিয়ে অ্যাক্সেস করতে পারবেন।');
+      }
+    } catch (error: unknown) {
+      setErrorMsg(error instanceof Error ? error.message : 'PIN যাচাই করা যায়নি। আবার চেষ্টা করুন।');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -60,20 +66,24 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
     }
 
     setLoading(true);
-    const result = await changeAdminPin(oldPin, newPin);
-    setLoading(false);
-
-    if (result.success) {
-      setSuccessMsg('পিন কোড সফলভাবে পরিবর্তন করা হয়েছে!');
-      setOldPin('');
-      setNewPin('');
-      setConfirmPin('');
-      setTimeout(() => {
-        setMode('unlock');
-        onClose();
-      }, 1200);
-    } else {
-      setErrorMsg(result.error || 'পিন পরিবর্তন ব্যর্থ হয়েছে।');
+    try {
+      const result = await changeAdminPin(oldPin, newPin);
+      if (result.success) {
+        setSuccessMsg('পিন কোড সফলভাবে পরিবর্তন ও ক্লাউডে যাচাই করা হয়েছে!');
+        setOldPin('');
+        setNewPin('');
+        setConfirmPin('');
+        setTimeout(() => {
+          setMode('unlock');
+          onClose();
+        }, 1200);
+      } else {
+        setErrorMsg(result.error || 'পিন পরিবর্তন ব্যর্থ হয়েছে।');
+      }
+    } catch (error: unknown) {
+      setErrorMsg(error instanceof Error ? error.message : 'PIN পরিবর্তন করা যায়নি। আবার চেষ্টা করুন।');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -217,6 +227,8 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
                 </label>
                 <input
                   type="password"
+                  inputMode="numeric"
+                  maxLength={10}
                   value={newPin}
                   onChange={(e) => setNewPin(e.target.value)}
                   placeholder="নতুন গোপন পিন"
@@ -231,6 +243,8 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
                 </label>
                 <input
                   type="password"
+                  inputMode="numeric"
+                  maxLength={10}
                   value={confirmPin}
                   onChange={(e) => setConfirmPin(e.target.value)}
                   placeholder="পুনরায় নতুন পিন দিন"

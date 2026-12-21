@@ -1394,55 +1394,103 @@ export function useCloudSync(
     }
   }, [isFirebaseAdmin, runLegacyMigrationToFirestore, updatePendingCount]);
 
-  // Change Admin PIN (Syncs across ALL Android phones via Firestore adminConfig/pinLock + Express/local)
+  // Change Admin PIN: require a freshly verified Google Admin and a server-verified current PIN.
   const changeAdminPin = useCallback(
     async (currentPin: string, newPin: string): Promise<{ success: boolean; error?: string }> => {
       const cleanCurrent = toEnDigits(currentPin).trim();
       const cleanNew = toEnDigits(newPin).trim();
-      if (cleanNew.length < 4) {
-        return { success: false, error: 'নতুন পিন কমপক্ষে ৪ সংখ্যার হতে হবে।' };
+
+      if (!/^\\d{4,10}$/.test(cleanCurrent)) {
+        return { success: false, error: 'বর্তমান পিন ৪ থেকে ১০ সংখ্যার হতে হবে।' };
+      }
+      if (!/^\\d{4,10}$/.test(cleanNew)) {
+        return { success: false, error: 'নতুন পিন ৪ থেকে ১০ সংখ্যার হতে হবে।' };
+      }
+      if (cleanCurrent === cleanNew) {
+        return { success: false, error: 'নতুন পিনটি বর্তমান পিনের থেকে আলাদা দিন।' };
+      }
+      if (!navigator.onLine) {
+        return { success: false, error: 'PIN পরিবর্তনের জন্য ইন্টারনেট সংযোগ প্রয়োজন। অনলাইনে এসে আবার চেষ্টা করুন।' };
       }
 
-      if (isFirebaseAdmin && auth.currentUser) {
-        const cfg = cloudPinConfig || (await fetchAdminPinConfigFromFirestore().catch(() => null)) || readLocalPinConfig();
-        if (cfg) {
-          const valid = await verifyPinAgainstConfig(cleanCurrent, cfg);
-          if (!valid) {
-            return { success: false, error: 'বর্তমান পিনটি সঠিক নয়!' };
+      const user = auth.currentUser;
+      if (!isFirebaseAdmin || !user) {
+        return { success: false, error: 'PIN পরিবর্তনের আগে অনুমোদিত Google Admin অ্যাকাউন্টে সংযুক্ত হন।' };
+      }
+
+      try {
+        // Refresh the Firebase token and re-check the authorized, verified Google account.
+        await user.getIdToken(true);
+        const adminVerified = await verifyAdminAccount(user);
+        if (!adminVerified || user.uid !== auth.currentUser?.uid) {
+          return { success: false, error: 'Google Admin পরিচয় যাচাই হয়নি। আবার Google দিয়ে সংযোগ করুন।' };
+        }
+
+        // Never trust localStorage or React state as the source of the current PIN.
+        const remoteCfg = await fetchAdminPinConfigFromFirestore();
+        if (!remoteCfg) {
+          return { success: false, error: 'ক্লাউডে এখনো PIN সেট করা নেই। আগে প্রথমবারের PIN সেটআপ সম্পন্ন করুন।' };
+        }
+
+        const currentPinValid = await verifyPinAgainstConfig(cleanCurrent, remoteCfg);
+        if (!currentPinValid) {
+          return { success: false, error: 'বর্তমান পিনটি সঠিক নয়!' };
+        }
+
+        // Save to Firestore, then read from the server and compare before reporting success.
+        const savedCfg = await saveAdminPinConfigToFirestore(cleanNew, user.uid);
+        const confirmedCfg = await fetchAdminPinConfigFromFirestore();
+        if (
+          !confirmedCfg ||
+          confirmedCfg.pinSalt !== savedCfg.pinSalt ||
+          confirmedCfg.pinHash !== savedCfg.pinHash ||
+          !(await verifyPinAgainstConfig(cleanNew, confirmedCfg))
+        ) {
+          throw new Error('Firestore থেকে নতুন PIN পুনরায় পড়ে যাচাই করা যায়নি।');
+        }
+
+        setCloudPinConfig(confirmedCfg);
+        writeLocalPinConfig(confirmedCfg);
+        setAdminPin(cleanNew);
+        setIsOwner(true);
+        setFirebaseConnected(true);
+        setSyncError(null);
+
+        // Keep the optional legacy Express mirror in sync when it is actually available.
+        if (expressAvailableRef.current === true) {
+          try {
+            const res = await fetchWithTimeout(
+              '/api/auth/change-pin',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ currentPin: cleanCurrent, newPin: cleanNew }),
+              },
+              5000
+            );
+            if (isJsonResponse(res) && res.ok) {
+              const data = await res.json();
+              if (data.adminToken) {
+                setAdminToken(data.adminToken);
+                localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, data.adminToken);
+              }
+            }
+          } catch {
+            // Firestore is the source of truth; an optional mirror failure does not undo it.
           }
         }
-        const savedCfg = await saveAdminPinConfigToFirestore(cleanNew, auth.currentUser.uid);
-        setCloudPinConfig(savedCfg);
-        writeLocalPinConfig(savedCfg);
-        setAdminPin(cleanNew);
-      }
 
-      if (expressAvailableRef.current === true && navigator.onLine) {
-        try {
-          const res = await fetchWithTimeout(
-            '/api/auth/change-pin',
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ currentPin: cleanCurrent, newPin: cleanNew }),
-            },
-            5000
-          );
-          if (isJsonResponse(res) && res.ok) {
-            const data = await res.json();
-            if (data.adminToken) {
-              setAdminToken(data.adminToken);
-              localStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, data.adminToken);
-            }
-          }
-        } catch {}
+        return { success: true };
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        setSyncError('Firestore-এ PIN পরিবর্তন বা যাচাই ব্যর্থ হয়েছে।');
+        return {
+          success: false,
+          error: `PIN পরিবর্তন হয়নি: ${message.slice(0, 180)}`,
+        };
       }
-
-      setAdminPin(cleanNew);
-      setIsOwner(true);
-      return { success: true };
     },
-    [cloudPinConfig, isFirebaseAdmin]
+    [isFirebaseAdmin]
   );
 
   // Submit Tenant Complaint / Help Message -> Firestore primary
