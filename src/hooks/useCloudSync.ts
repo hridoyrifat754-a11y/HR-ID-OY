@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import { onAuthStateChanged, getRedirectResult, signInWithPopup, signInWithRedirect, signOut, User } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import {
   auth,
@@ -291,6 +291,24 @@ export function useCloudSync(
       if (res.quotaExceeded) {
         setSyncError('Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।');
       }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Complete mobile Google sign-in redirects and surface redirect failures.
+  useEffect(() => {
+    let active = true;
+    getRedirectResult(auth).catch((err: unknown) => {
+      if (!active) return;
+      const mapped = mapFirebaseAuthErrorBn(err);
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error('Google redirect sign-in diagnostic:', {
+        code: (err as { code?: string })?.code || mapped.code,
+        message: detail,
+      });
+      setSyncError(`${mapped.message} বিস্তারিত: ${detail.slice(0, 180)}`);
     });
     return () => {
       active = false;
@@ -633,6 +651,15 @@ export function useCloudSync(
     needsPinSetup?: boolean;
   }> => {
     try {
+      // Firebase recommends redirect-based OAuth on mobile browsers.
+      // Popups are unreliable in Android browser/PWA contexts.
+      const isMobileBrowser =
+        typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+      if (isMobileBrowser) {
+        await signInWithRedirect(auth, googleProvider);
+        return { success: true };
+      }
+
       const result = await signInWithPopup(auth, googleProvider);
       const user = result.user;
       const isValidAdmin = await verifyAdminAccount(user);
