@@ -651,15 +651,10 @@ export function useCloudSync(
     needsPinSetup?: boolean;
   }> => {
     try {
-      // Firebase recommends redirect-based OAuth on mobile browsers.
-      // Popups are unreliable in Android browser/PWA contexts.
-      const isMobileBrowser =
-        typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-      if (isMobileBrowser) {
-        await signInWithRedirect(auth, googleProvider);
-        return { success: true };
-      }
-
+      // This app is hosted on Vercel while Firebase authDomain is firebaseapp.com.
+      // Redirect sign-in can fail on modern browsers because the auth helper is cross-origin
+      // and third-party storage is restricted. Firebase documents popup sign-in as an
+      // alternative for externally hosted apps. Open it directly from the user's click.
       const result = await signInWithPopup(auth, googleProvider);
       const user = result.user;
       const isValidAdmin = await verifyAdminAccount(user);
