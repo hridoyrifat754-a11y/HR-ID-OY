@@ -74,17 +74,16 @@ export interface RoomUnitGroup {
 }
 
 export const ROOM_UNIT_GROUPS: RoomUnitGroup[] = [
-  // সিঙ্গেল রুমসমূহ (১, ২, ৩, ৪, ৫, ৬, ৭, ৮, ৩৩)
+  { id: 'unit-7-8', label: '৭–৮ ইউনিট/জোড়া', shortLabel: 'জোড়া ৭–৮', type: 'unit', rooms: [7, 8], floor: 3 },
+  // সিঙ্গেল রুমসমূহ (১, ২, ৩, ৪, ৫, ৬, ৩৩)
   { id: 'single-1', label: '১ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [1], floor: 2 },
   { id: 'single-2', label: '২ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [2], floor: 2 },
   { id: 'single-3', label: '৩ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [3], floor: 2 },
   { id: 'single-4', label: '৪ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [4], floor: 2 },
   { id: 'single-5', label: '৫ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [5], floor: 2 },
   { id: 'single-6', label: '৬ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [6], floor: 3 },
-  { id: 'single-7', label: '৭ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [7], floor: 3 },
-  { id: 'single-8', label: '৮ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [8], floor: 3 },
   { id: 'single-33', label: '৩৩ সিঙ্গেল', shortLabel: 'সিঙ্গেল', type: 'single', rooms: [33], floor: 7 },
-  // ইউনিট / জোড়া রুমসমূহ (৯–১০ থেকে ৩১–৩২)
+  // ইউনিট / জোড়া রুমসমূহ (৭–৮ থেকে ৩১–৩২)
   { id: 'unit-9-10', label: '৯–১০ ইউনিট/জোড়া', shortLabel: 'জোড়া ৯–১০', type: 'unit', rooms: [9, 10], floor: 4 },
   { id: 'unit-11-12', label: '১১–১২ ইউনিট/জোড়া', shortLabel: 'জোড়া ১১–১২', type: 'unit', rooms: [11, 12], floor: 4 },
   { id: 'unit-13-14', label: '১৩–১৪ ইউনিট/জোড়া', shortLabel: 'জোড়া ১৩–১৪', type: 'unit', rooms: [13, 14], floor: 4 },
@@ -112,22 +111,22 @@ export interface JointGroupMeta {
 }
 
 export const JOINT_GROUPS: JointGroupMeta[] = [
-  { index: 14, label: 'ডাইনিং সাব-মিটার (রুম ১–২)', category: 'dining', rooms: [1, 2], floor: 2 },
-  { index: 15, label: 'ডাইনিং সাব-মিটার (রুম ৩–৪–৫)', category: 'dining', rooms: [3, 4, 5], floor: 2 },
-  { index: 16, label: 'ডাইনিং সাব-মিটার (রুম ৬–৭)', category: 'dining', rooms: [6, 7], floor: 3 },
-  { index: 13, label: 'ডাইনিং সাব-মিটার (রুম ৩৪–৩৫)', category: 'dining', rooms: [34, 35], floor: 2 },
-  { index: 1, label: 'ডাইনিং সাব-মিটার (৯–১০ ইউনিট/জোড়া)', category: 'dining', rooms: [9, 10], floor: 4 },
-  { index: 2, label: 'ডাইনিং সাব-মিটার (১১–১২ ইউনিট/জোড়া)', category: 'dining', rooms: [11, 12], floor: 4 },
-  { index: 3, label: 'ডাইনিং সাব-মিটার (১৩–১৪ ইউনিট/জোড়া)', category: 'dining', rooms: [13, 14], floor: 4 },
-  { index: 4, label: 'ডাইনিং সাব-মিটার (১৫–১৬ ইউনিট/জোড়া)', category: 'dining', rooms: [15, 16], floor: 4 },
-  { index: 5, label: 'ডাইনিং সাব-মিটার (১৭–১৮ ইউনিট/জোড়া)', category: 'dining', rooms: [17, 18], floor: 5 },
-  { index: 6, label: 'ডাইনিং সাব-মিটার (১৯–২০ ইউনিট/জোড়া)', category: 'dining', rooms: [19, 20], floor: 5 },
-  { index: 7, label: 'ডাইনিং সাব-মিটার (২১–২২ ইউনিট/জোড়া)', category: 'dining', rooms: [21, 22], floor: 5 },
-  { index: 8, label: 'ডাইনিং সাব-মিটার (২৩–২৪ ইউনিট/জোড়া)', category: 'dining', rooms: [23, 24], floor: 5 },
-  { index: 9, label: 'ডাইনিং সাব-মিটার (২৫–২৬ ইউনিট/জোড়া)', category: 'dining', rooms: [25, 26], floor: 6 },
-  { index: 10, label: 'ডাইনিং সাব-মিটার (২৭–২৮ ইউনিট/জোড়া)', category: 'dining', rooms: [27, 28], floor: 6 },
-  { index: 11, label: 'ডাইনিং সাব-মিটার (২৯–৩০ ইউনিট/জোড়া)', category: 'dining', rooms: [29, 30], floor: 6 },
-  { index: 12, label: 'ডাইনিং সাব-মিটার (৩১–৩২ ইউনিট/জোড়া)', category: 'dining', rooms: [31, 32], floor: 6 },
+  { index: 14, label: 'ডাইনিং সাবমিটার (রুম ১–২)', category: 'dining', rooms: [1, 2], floor: 2 },
+  { index: 15, label: 'ডাইনিং সাবমিটার (রুম ৩–৪–৫)', category: 'dining', rooms: [3, 4, 5], floor: 2 },
+  { index: 16, label: 'ডাইনিং সাবমিটার (রুম ৬–৭)', category: 'dining', rooms: [6, 7], floor: 3 },
+  { index: 13, label: 'ডাইনিং সাবমিটার (রুম ৩৪–৩৫)', category: 'dining', rooms: [34, 35], floor: 2 },
+  { index: 1, label: 'ডাইনিং সাবমিটার (৯–১০ ইউনিট/জোড়া)', category: 'dining', rooms: [9, 10], floor: 4 },
+  { index: 2, label: 'ডাইনিং সাবমিটার (১১–১২ ইউনিট/জোড়া)', category: 'dining', rooms: [11, 12], floor: 4 },
+  { index: 3, label: 'ডাইনিং সাবমিটার (১৩–১৪ ইউনিট/জোড়া)', category: 'dining', rooms: [13, 14], floor: 4 },
+  { index: 4, label: 'ডাইনিং সাবমিটার (১৫–১৬ ইউনিট/জোড়া)', category: 'dining', rooms: [15, 16], floor: 4 },
+  { index: 5, label: 'ডাইনিং সাবমিটার (১৭–১৮ ইউনিট/জোড়া)', category: 'dining', rooms: [17, 18], floor: 5 },
+  { index: 6, label: 'ডাইনিং সাবমিটার (১৯–২০ ইউনিট/জোড়া)', category: 'dining', rooms: [19, 20], floor: 5 },
+  { index: 7, label: 'ডাইনিং সাবমিটার (২১–২২ ইউনিট/জোড়া)', category: 'dining', rooms: [21, 22], floor: 5 },
+  { index: 8, label: 'ডাইনিং সাবমিটার (২৩–২৪ ইউনিট/জোড়া)', category: 'dining', rooms: [23, 24], floor: 5 },
+  { index: 9, label: 'ডাইনিং সাবমিটার (২৫–২৬ ইউনিট/জোড়া)', category: 'dining', rooms: [25, 26], floor: 6 },
+  { index: 10, label: 'ডাইনিং সাবমিটার (২৭–২৮ ইউনিট/জোড়া)', category: 'dining', rooms: [27, 28], floor: 6 },
+  { index: 11, label: 'ডাইনিং সাবমিটার (২৯–৩০ ইউনিট/জোড়া)', category: 'dining', rooms: [29, 30], floor: 6 },
+  { index: 12, label: 'ডাইনিং সাবমিটার (৩১–৩২ ইউনিট/জোড়া)', category: 'dining', rooms: [31, 32], floor: 6 },
 ];
 
 export const DEFAULT_SETTINGS: BuildingSettings = {

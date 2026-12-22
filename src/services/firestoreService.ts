@@ -167,7 +167,7 @@ export function sanitizeSharedMeterPayload(rec: JointMeterRecord) {
   return {
     id: safeId(rec.id, `shared-${Date.now()}`),
     groupIndex: safeInt(rec.groupIndex, 1, 50, 1),
-    groupName: clampStr(rec.groupName || 'ডাইনিং সাব-মিটার', 120),
+    groupName: clampStr(rec.groupName || 'ডাইনিং সাবমিটার', 120),
     rooms,
     month: safeMonth(rec.month),
     prev: safeNum(rec.prev, 0),
@@ -201,6 +201,7 @@ export function sanitizeBillPayload(bill: BillRecord, tenantUid?: string) {
     sharedElectricity: safeNum(bill.sharedElectricity, 0),
     other: safeNum(bill.other, 0),
     note: clampStr(bill.note || '', 200),
+    notice: clampStr(bill.notice || '', 500),
     total: safeNum(bill.total, 0),
     paid: safeNum(bill.paid, 0),
     due: safeNum(bill.due, 0),

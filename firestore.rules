@@ -149,7 +149,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'roomId', 'roomNo', 'floor', 'tenantName', 'tenantPhone', 'tenantUid', 'month',
           'prev', 'now', 'units', 'rate', 'electricityCost', 'rent',
-          'sharedElectricity', 'other', 'note', 'total', 'paid', 'due',
+          'sharedElectricity', 'other', 'note', 'notice', 'total', 'paid', 'due',
           'paymentMethod', 'trxId', 'unitGroupId', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
@@ -169,6 +169,7 @@ service cloud.firestore {
         data.sharedElectricity is number && data.sharedElectricity >= 0 &&
         data.other is number && data.other >= 0 &&
         data.note is string && data.note.size() <= 200 &&
+        (!('notice' in data) || (data.notice is string && data.notice.size() <= 500)) &&
         data.total is number && data.total >= 0 &&
         data.paid is number && data.paid >= 0 &&
         data.due is number && data.due >= 0 &&

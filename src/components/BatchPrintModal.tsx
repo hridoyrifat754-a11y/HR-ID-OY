@@ -114,7 +114,7 @@ export const BatchPrintModal: React.FC<BatchPrintModalProps> = ({
 ২. নিজস্ব বিদ্যুৎ (${formatNum(bill.units, useBn)} ইউনিট @ ${formatCurrency(bill.rate, useBn)}): ${formatCurrency(bill.electricityCost, useBn)}
    [আগের রিডিং: ${formatNum(bill.prev, useBn)} | বর্তমান: ${formatNum(bill.now, useBn)}]
 ৩. ডাইনিং মিটার ভাগ: ${formatCurrency(bill.sharedElectricity, useBn)}${diningDetails ? `\n${diningDetails}` : ''}
-${bill.other > 0 ? `৪. অন্যান্য (${bill.note || 'চার্জ'}): ${formatCurrency(bill.other, useBn)}\n` : bill.note ? `নোটিশ: ${bill.note}\n` : ''}------------------------------------
+${bill.other > 0 ? `৪. অন্যান্য (${bill.note || 'চার্জ'}): ${formatCurrency(bill.other, useBn)}\n` : ''}${(bill.notice || (bill.other <= 0 ? bill.note : '')).trim() ? `নোটিশ: ${bill.notice || bill.note}\n` : ''}\n------------------------------------
 *সর্বমোট বিল: ${formatCurrency(bill.total, useBn)}*
 ------------------------------------
 ধন্যবাদান্তে,
@@ -564,7 +564,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                                 </tr>
                                 <tr>
                                   <td className="py-1 px-1.5">
-                                    <div className="font-medium">৩. ডাইনিং সাব-মিটার ভাগ</div>
+                                    <div className="font-medium">৩. ডাইনিং সাবমিটার ভাগ</div>
                                     {matchingShared.length > 0 ? (
                                       <div className="mt-0.5 space-y-0.5 text-[8.5px] sm:text-[9px] text-slate-600 leading-tight">
                                         {matchingShared.map((rec) => {
@@ -623,10 +623,10 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                           </div>
 
                           <div>
-                            {bill.other <= 0 && bill.note && bill.note.trim() && (
-                              <div className="mt-1 text-[9.5px] text-slate-700 bg-amber-50/70 px-1.5 py-0.5 rounded border border-amber-200 truncate">
+                            {(bill.notice || (bill.other <= 0 ? bill.note : '')).trim() && (
+                              <div className="mt-1 text-[9.5px] text-slate-700 bg-amber-50/70 px-1.5 py-1 rounded border border-amber-200 whitespace-pre-wrap break-words">
                                 <strong>নোটিশ: </strong>
-                                <span>{bill.note}</span>
+                                <span>{bill.notice || bill.note}</span>
                               </div>
                             )}
                             <div className="mt-1.5 text-[10px] text-slate-600 bg-slate-50 px-1.5 py-1 rounded border border-slate-200 truncate">

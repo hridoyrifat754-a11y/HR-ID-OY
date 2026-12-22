@@ -69,6 +69,7 @@ interface UnitRoomDraft {
   now: number;
   other: number;
   note: string;
+  notice: string;
   paid: number;
 }
 
@@ -100,6 +101,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
   const [now, setNow] = useState<number>(0);
   const [other, setOther] = useState<number>(0);
   const [note, setNote] = useState<string>('');
+  const [notice, setNotice] = useState<string>('');
   const [paid, setPaid] = useState<number>(0);
 
   // Unit-wise billing state (Admin only)
@@ -163,7 +165,8 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
       setPrev(existingBillThisMonth.prev);
       setNow(existingBillThisMonth.now);
       setOther(existingBillThisMonth.other);
-      setNote(existingBillThisMonth.note || '');
+      setNote(existingBillThisMonth.other > 0 ? existingBillThisMonth.note || '' : '');
+      setNotice(existingBillThisMonth.notice || (existingBillThisMonth.other <= 0 ? existingBillThisMonth.note || '' : ''));
       setPaid(existingBillThisMonth.paid);
       return;
     }
@@ -182,6 +185,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
 
     setOther(0);
     setNote('');
+    setNotice('');
     setPaid(0);
   }, [selectedRoomNo, month, bills, currentRoom]);
 
@@ -210,7 +214,8 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
           prev: existingThisMonth.prev,
           now: existingThisMonth.now,
           other: existingThisMonth.other,
-          note: existingThisMonth.note || '',
+          note: existingThisMonth.other > 0 ? existingThisMonth.note || '' : '',
+          notice: existingThisMonth.notice || (existingThisMonth.other <= 0 ? existingThisMonth.note || '' : ''),
           paid: existingThisMonth.paid,
         };
         totalPrevSum += existingThisMonth.prev;
@@ -228,6 +233,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
           now: carriedPrev,
           other: 0,
           note: '',
+          notice: '',
           paid: 0,
         };
         totalPrevSum += carriedPrev;
@@ -284,6 +290,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
       sharedElectricity,
       other,
       note,
+      notice: notice.trim(),
       total,
       paid,
       due,
@@ -317,6 +324,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
         now: 0,
         other: 0,
         note: '',
+        notice: '',
         paid: 0,
       };
       const rmRate = rm?.rate || settings.defaultUnitRate || 12;
@@ -347,6 +355,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
         note: isSharedMode
           ? `${draft.note ? draft.note + ' · ' : ''}ইউনিট মিটার ৫০/৫০ ভাগ (${idx + 1}/${roomCount})`
           : draft.note,
+        notice: draft.notice || '',
         total: rmTotal,
         paid: draft.paid,
         due: rmDue,
@@ -360,7 +369,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
     setUnitDrafts((prevMap) => ({
       ...prevMap,
       [roomNo]: {
-        ...(prevMap[roomNo] || { roomNo, prev: 0, now: 0, other: 0, note: '', paid: 0 }),
+        ...(prevMap[roomNo] || { roomNo, prev: 0, now: 0, other: 0, note: '', notice: '', paid: 0 }),
         ...patch,
       },
     }));
@@ -409,6 +418,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
         sharedElectricity: p.sharedElectricity,
         other: p.other,
         note: p.note,
+        notice: p.notice,
         total: p.total,
         paid: p.paid,
         due: p.due,
@@ -461,8 +471,7 @@ ${settings.buildingName}
 ২. নিজস্ব বিদ্যুৎ (${formatNum(b.units, useBn)} ইউনিট): ${formatCurrency(b.electricityCost, useBn)}
    [আগের রিডিং: ${formatNum(b.prev, useBn)} | বর্তমান: ${formatNum(b.now, useBn)}]
 ৩. ডাইনিং মিটার ভাগ: ${formatCurrency(b.sharedElectricity, useBn)}${diningDetails ? `\n${diningDetails}` : ''}
-${b.other > 0 ? `৪. অন্যান্য (${b.note || 'সার্ভিস চার্জ'}): ${formatCurrency(b.other, useBn)}\n` : b.note ? `নোটিশ: ${b.note}\n` : ''}
-------------------------------------
+${b.other > 0 ? `৪. অন্যান্য (${b.note || 'সার্ভিস চার্জ'}): ${formatCurrency(b.other, useBn)}\\n` : ''}${(b.notice || (b.other <= 0 ? b.note : '')).trim() ? `নোটিশ: ${b.notice || b.note}\\n` : ''}\\n------------------------------------
 *সর্বমোট বিল: ${formatCurrency(b.total, useBn)}*
 ------------------------------------
 ধন্যবাদ,
@@ -674,7 +683,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  ডাইনিং সাব-মিটার ভাগ
+                  ডাইনিং সাবমিটার ভাগ
                 </label>
                 <div className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg font-mono font-bold text-amber-700">
                   {formatCurrency(sharedElectricity, useBn)}
@@ -688,7 +697,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
             </div>
 
             {/* Other charges and payment entry */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   অন্যান্য চার্জ (টাকা)
@@ -705,15 +714,20 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  অন্যান্য চার্জের বিবরণ / নোটিশ
+                  অন্যান্য চার্জের বিবরণ
                 </label>
                 <input
                   type="text"
-                  placeholder="যেমন: পানির বিল / ভাড়াটিয়ার জন্য নোটিশ"
+                  placeholder="যেমন: পানির বিল / সার্ভিস চার্জ"
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">ভাড়াটিয়ার জন্য নোটিশ</label>
+                <input type="text" maxLength={500} placeholder="যেমন: আগামী মাসের ভাড়া ৫ তারিখের মধ্যে পরিশোধ করুন" value={notice} onChange={(e) => setNotice(e.target.value)} className="w-full px-3 py-2 text-sm border border-amber-300 rounded-lg" />
               </div>
 
               <div>
@@ -1006,7 +1020,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
                     <div>
                       <label className="block font-semibold text-slate-700 mb-1">অন্যান্য (৳):</label>
                       <input
@@ -1021,14 +1035,18 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                       />
                     </div>
                     <div>
-                      <label className="block font-semibold text-slate-700 mb-1">বিবরণ / নোটিশ:</label>
+                      <label className="block font-semibold text-slate-700 mb-1">অন্যান্য চার্জের বিবরণ:</label>
                       <input
                         type="text"
-                        placeholder="পানি/ময়লা বা নোটিশ..."
+                        placeholder="পানি/ময়লা বা সার্ভিস চার্জ..."
                         value={p.draft.note}
                         onChange={(e) => updateUnitDraft(p.roomNo, { note: e.target.value })}
                         className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
                       />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">ভাড়াটিয়ার জন্য নোটিশ:</label>
+                      <input type="text" maxLength={500} placeholder="ভাড়াটিয়ার জন্য নোটিশ লিখুন..." value={p.draft.notice} onChange={(e) => updateUnitDraft(p.roomNo, { notice: e.target.value })} className="w-full px-2.5 py-1.5 border border-amber-300 rounded-lg bg-white" />
                     </div>
                     <div>
                       <div className="flex items-center justify-between mb-1">
