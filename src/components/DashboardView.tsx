@@ -729,7 +729,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-indigo-100">
               <div>
                 <h4 className="text-sm font-bold text-slate-900">
-                  রুম ইউনিট/জোড়া, সিঙ্গেল ও ডাইনিং সাব-মিটার কাঠামো
+                  রুম ইউনিট/জোড়া, সিঙ্গেল ও ডাইনিং সাবমিটার কাঠামো
                 </h4>
                 <p className="text-[11px] text-slate-600">
                   প্রতিটি জোড়া ইউনিটে ৩টি সাব-মিটার (২টি রুম মিটার + ১টি ডাইনিং) · ডাইনিং মিটার: রুম ১–২ (÷২), রুম ৩–৪–৫ (÷৩), রুম ৬–৭ (÷২), ৩৪–৩৫ (÷২) এবং ৯–৩২ জোড়া

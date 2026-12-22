@@ -117,7 +117,36 @@ export interface AppDatabase {
   lastUpdated?: string;
 }
 
-export type UserRole = 'admin' | 'tenant' | 'user' | 'guest';
+export type UserRole = 'admin' | 'shared_admin' | 'tenant' | 'user' | 'guest';
+
+export type SharedAdminStatus = 'pending' | 'approved' | 'suspended' | 'revoked';
+
+export interface SharedAdminRecord {
+  id: string;
+  label: string;
+  note?: string;
+  status: SharedAdminStatus;
+  hasPin: boolean;
+  failedAttempts?: number;
+  lockedUntil?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  approvedAt?: string | null;
+  revokedAt?: string | null;
+  lastLoginAt?: string | null;
+  createdByUid?: string;
+}
+
+export interface TenantPinStatusRecord {
+  roomId: string;
+  roomNo: number;
+  status: 'active' | 'revoked';
+  hasPin: boolean;
+  failedAttempts?: number;
+  lockedUntil?: string | null;
+  updatedAt: string;
+  updatedByUid?: string;
+}
 
 export interface AuthSession {
   isLoggedIn: boolean;
@@ -128,21 +157,61 @@ export interface AuthSession {
   roomId?: string;
   floor?: number;
   phone?: string;
+  viewerId?: string;
+  viewerLabel?: string;
+  readOnly?: boolean;
+}
+
+/**
+ * Main Admin full-control helper:
+ * ONLY Main Admin (verified Google + PIN session) can create/edit/delete data.
+ */
+export function canManageApp(
+  authSession?: AuthSession | null,
+  isOwner?: boolean
+): boolean {
+  if (authSession?.role === 'shared_admin' || authSession?.readOnly) {
+    return false;
+  }
+  return Boolean(isOwner || (authSession?.isLoggedIn && authSession.role === 'admin'));
+}
+
+/**
+ * Room Directory access helper:
+ * - Main Admin: full view + edit + PIN reset
+ * - Shared Admin (read-only viewer): view ONLY
+ * - Tenant / User / Guest: denied
+ */
+export function canAccessRoomDirectory(
+  authSession?: AuthSession | null,
+  isOwner?: boolean
+): boolean {
+  if (isOwner || (authSession?.isLoggedIn && authSession.role === 'admin')) {
+    return true;
+  }
+  if (authSession?.isLoggedIn && authSession.role === 'shared_admin') {
+    return true;
+  }
+  return false;
 }
 
 /**
  * Privacy Rule Helper:
- * - Admin (কর্তৃপক্ষ হৃদয়) can view ALL financials.
+ * - Main Admin (কর্তৃপক্ষ হৃদয়) can view ALL financials.
+ * - Approved Shared Admin (read-only viewer) can view ALL financials (read-only).
  * - Logged-in Tenant of room X can view ONLY room X's financials.
- * - For all other rooms, other tenants can only see the member's name;
- *   phone number, rent amount, and electricity bill/due are hidden/masked.
+ * - Guests/other users cannot view any room's private financials.
  */
 export function canViewRoomFinancials(
   roomNo: number,
   authSession?: AuthSession | null,
   isOwner?: boolean
 ): boolean {
-  if (isOwner || (authSession?.role === 'admin' && authSession?.isLoggedIn)) {
+  if (
+    isOwner ||
+    (authSession?.isLoggedIn &&
+      (authSession.role === 'admin' || authSession.role === 'shared_admin'))
+  ) {
     return true;
   }
   if (
@@ -154,4 +223,3 @@ export function canViewRoomFinancials(
   }
   return false;
 }
-

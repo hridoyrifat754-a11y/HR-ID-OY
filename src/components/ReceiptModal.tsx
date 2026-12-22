@@ -12,11 +12,12 @@ import {
 } from '../constants';
 import { Printer, Copy, Check, X, Send, MessageCircle, FileDown, Loader2, ImageDown, Share2 } from 'lucide-react';
 import {
-  downloadA6ReceiptPdf,
+  downloadReceiptPdf,
   exportA6ReceiptGalleryImage,
   saveOrShareGalleryImage,
   isIOSDevice,
   GalleryImageItem,
+  ReceiptPaperSize,
 } from '../utils/pdfExport';
 
 interface ReceiptModalProps {
@@ -39,12 +40,15 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   isOwner = false,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [paperSize, setPaperSize] = useState<ReceiptPaperSize>('a6');
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [downloadingImage, setDownloadingImage] = useState(false);
   const [savedGalleryImg, setSavedGalleryImg] = useState<GalleryImageItem | null>(null);
   const [isEditingPayment, setIsEditingPayment] = useState(false);
   const [paymentInput, setPaymentInput] = useState(bill.paid.toString());
   const receiptRef = useRef<HTMLDivElement>(null);
+  const isA5 = paperSize === 'a5';
+  const paperLabel = isA5 ? 'A5' : 'A6';
 
   const useBn = settings.useBengaliDigits;
   const floorName = FLOOR_NAMES_BN[bill.floor] || `${bill.floor} তলা`;
@@ -65,28 +69,30 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     window.print();
   };
 
-  const handleDownloadA6Pdf = async () => {
+  const handleDownloadPdf = async () => {
     if (!receiptRef.current || downloadingPdf) return;
     setDownloadingPdf(true);
     try {
-      await downloadA6ReceiptPdf(
+      await downloadReceiptPdf(
         receiptRef.current,
-        `AlamKhan_Room_${bill.roomNo}_${bill.month}_A6.pdf`
+        `AlamKhan_Room_${bill.roomNo}_${bill.month}_${paperLabel}.pdf`,
+        paperSize
       );
     } catch (e) {
-      console.error('A6 PDF export error:', e);
+      console.error(`${paperLabel} PDF export error:`, e);
     } finally {
       setDownloadingPdf(false);
     }
   };
 
-  const handleSaveA6ToGallery = async () => {
+  const handleSaveToGallery = async () => {
     if (!receiptRef.current || downloadingImage) return;
     setDownloadingImage(true);
     try {
       const item = await exportA6ReceiptGalleryImage(
         receiptRef.current,
-        `AlamKhan_Room_${bill.roomNo}_${bill.month}_A6.jpg`
+        `AlamKhan_Room_${bill.roomNo}_${bill.month}_${paperLabel}.jpg`,
+        paperSize
       );
       setSavedGalleryImg(item);
       if (isIOSDevice()) {
@@ -96,7 +102,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
         );
       }
     } catch (e) {
-      console.error('A6 Gallery image export error:', e);
+      console.error(`${paperLabel} Gallery image export error:`, e);
     } finally {
       setDownloadingImage(false);
     }
@@ -155,9 +161,20 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
     setIsEditingPayment(false);
   };
 
+  const isPaid = bill.due <= 0;
+  const isPartial = !isPaid && bill.paid > 0;
+  const printPageCss = isA5
+    ? `@media print { @page { size: A5 portrait; margin: 4mm; } }`
+    : `@media print { @page { size: A6 portrait; margin: 2.5mm; } }`;
+
   return (
     <div className="print-modal-backdrop fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4">
-      <div className="print-modal-shell relative w-full max-w-xl bg-white rounded-xl shadow-2xl border border-slate-200 overflow-hidden my-4">
+      <style>{printPageCss}</style>
+      <div
+        className={`print-modal-shell relative w-full ${
+          isA5 ? 'max-w-2xl' : 'max-w-xl'
+        } bg-white rounded-xl shadow-2xl border border-slate-200 overflow-hidden my-4`}
+      >
 
         {/* Top Modal Controls (Hidden in Print) */}
         <div className="no-print flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-3.5 bg-slate-900 text-white border-b border-slate-800">
@@ -166,12 +183,44 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
               রসিদ প্রিভিউ — রুম {formatNum(bill.roomNo, useBn)}
             </span>
             <span className="text-[11px] text-slate-300">
-              A6 পেপার সাইজ (১০৫×১৪৮ মি.মি.) PDF ডাউনলোড সুবিধা
+              {isA5
+                ? 'A5 পেপার সাইজ (১৪৮×২১০ মি.মি.) — বড় ও স্পষ্ট প্রিন্ট'
+                : 'A6 পেপার সাইজ (১০৫×১৪৮ মি.মি.) — ডিফল্ট কম্প্যাক্ট প্রিন্ট'}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
+            {/* A6 / A5 Paper Size Selector */}
+            <div
+              className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700"
+              role="group"
+              aria-label="রসিদের পেপার সাইজ"
+            >
+              <button
+                type="button"
+                onClick={() => setPaperSize('a6')}
+                className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors ${
+                  !isA5
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                A6
+              </button>
+              <button
+                type="button"
+                onClick={() => setPaperSize('a5')}
+                className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors ${
+                  isA5
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                A5
+              </button>
+            </div>
+
             <button
-              onClick={handleSaveA6ToGallery}
+              onClick={handleSaveToGallery}
               disabled={downloadingImage}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-400 text-white rounded-lg text-xs font-bold transition-colors shadow-xs"
               title="ছবি হিসেবে ফোনের গ্যালারিতে সেভ করুন"
@@ -184,17 +233,17 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
               <span>{downloadingImage ? 'তৈরি হচ্ছে...' : 'গ্যালারি (ছবি)'}</span>
             </button>
             <button
-              onClick={handleDownloadA6Pdf}
+              onClick={handleDownloadPdf}
               disabled={downloadingPdf}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:bg-indigo-400 text-white rounded-lg text-xs font-bold transition-colors shadow-xs"
-              title="A6 সাইজে PDF রসিদ ডাউনলোড করুন"
+              title={`${paperLabel} সাইজে PDF রসিদ ডাউনলোড করুন`}
             >
               {downloadingPdf ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <FileDown className="w-3.5 h-3.5" />
               )}
-              <span>{downloadingPdf ? 'তৈরি হচ্ছে...' : 'A6 PDF'}</span>
+              <span>{downloadingPdf ? 'তৈরি হচ্ছে...' : `${paperLabel} PDF`}</span>
             </button>
             <a
               href={whatsappShareUrl}
@@ -260,185 +309,312 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
           </div>
         )}
 
-        {/* Printable A6 Receipt Paper */}
-        <div
-          id="receipt-printable"
-          ref={receiptRef}
-          className="receipt-container a6-receipt-sheet p-5 sm:p-6 bg-white text-slate-900 font-sans mx-auto max-w-[440px]"
-        >
-          {/* Header */}
-          <div className="text-center pb-3 border-b-2 border-slate-900">
-            <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900">
-              {settings.buildingName}
-            </h2>
-            <p className="text-[11px] text-slate-600 mt-0.5">
-              {settings.buildingAddress} · হেল্পলাইন: {settings.landlordPhone || SUPPORT_PHONES_DISPLAY}
-            </p>
-            <div className="inline-block mt-1.5 px-3 py-0.5 border border-slate-900 rounded font-bold text-[11px] tracking-wider uppercase">
-              বাড়ি ভাড়া ও বিদ্যুৎ বিলের রশিদ (A6)
+        {/* Printable A6 / A5 High-Contrast Receipt Paper */}
+        <div className="p-2 sm:p-4 bg-slate-100/70 overflow-x-auto">
+          <div
+            id="receipt-printable"
+            ref={receiptRef}
+            className={`receipt-container ${
+              isA5
+                ? 'a5-receipt-sheet p-5 sm:p-7 max-w-[560px]'
+                : 'a6-receipt-sheet p-4 sm:p-5 max-w-[440px]'
+            } bg-white text-black font-sans mx-auto border-2 border-slate-900 rounded-lg shadow-sm`}
+          >
+            {/* Header */}
+            <div className="text-center pb-3 border-b-2 border-black">
+              <h2
+                className={`${
+                  isA5 ? 'text-2xl sm:text-[28px]' : 'text-xl sm:text-2xl'
+                } font-extrabold tracking-tight text-black leading-tight`}
+              >
+                {settings.buildingName}
+              </h2>
+              <p className={`${isA5 ? 'text-sm' : 'text-xs sm:text-[13px]'} font-semibold text-slate-800 mt-1`}>
+                {settings.buildingAddress} · মোবাইল: {settings.landlordPhone || SUPPORT_PHONES_DISPLAY}
+              </p>
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+                <span
+                  className={`inline-block px-3 py-1 border-2 border-black rounded font-extrabold ${
+                    isA5 ? 'text-sm' : 'text-xs sm:text-[13px]'
+                  } text-black bg-slate-100`}
+                >
+                  বাড়ি ভাড়া ও বিদ্যুৎ বিলের রশিদ ({paperLabel})
+                </span>
+                <span
+                  className={`inline-block px-2.5 py-1 rounded font-extrabold ${
+                    isA5 ? 'text-xs sm:text-sm' : 'text-xs'
+                  } border-2 ${
+                    isPaid
+                      ? 'bg-emerald-100 border-emerald-800 text-emerald-950'
+                      : isPartial
+                      ? 'bg-amber-100 border-amber-800 text-amber-950'
+                      : 'bg-rose-100 border-rose-800 text-rose-950'
+                  }`}
+                >
+                  {isPaid ? '✓ পরিশোধিত' : isPartial ? 'আংশিক জমা' : 'অপরিশোধিত'}
+                </span>
+              </div>
             </div>
-          </div>
 
-          {/* Metadata Grid */}
-          <div className="grid grid-cols-2 gap-2 py-2.5 text-xs border-b border-slate-200">
-            <div>
-              <p>
-                <span className="text-slate-500">আইডি:</span>{' '}
-                <span className="font-mono font-medium">{bill.id.slice(0, 12)}</span>
-              </p>
-              <p className="mt-0.5">
-                <span className="text-slate-500">রুম:</span>{' '}
-                <strong className="text-slate-900">রুম {formatNum(bill.roomNo, useBn)} ({floorName})</strong>
-              </p>
-              <p className="mt-0.5">
-                <span className="text-slate-500">ভাড়াটিয়া:</span>{' '}
-                <strong className="text-slate-900">{bill.tenantName}</strong>
-              </p>
+            {/* Tenant & Bill Metadata */}
+            <div
+              className={`grid grid-cols-1 sm:grid-cols-2 gap-2.5 py-3 border-b-2 border-slate-900 ${
+                isA5 ? 'text-sm sm:text-[15px]' : 'text-[13px] sm:text-sm'
+              } leading-snug`}
+            >
+              <div className="space-y-1">
+                <p>
+                  <span className="font-semibold text-slate-700">রুম: </span>
+                  <strong className="font-extrabold text-black text-base">
+                    {formatNum(bill.roomNo, useBn)} ({floorName})
+                  </strong>
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-700">ভাড়াটিয়া: </span>
+                  <strong className="font-extrabold text-black break-words">
+                    {bill.tenantName}
+                  </strong>
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-700">মোবাইল: </span>
+                  <strong className="font-mono font-bold text-black">
+                    {bill.tenantPhone || '—'}
+                  </strong>
+                </p>
+              </div>
+              <div className="sm:text-right space-y-1">
+                <p>
+                  <span className="font-semibold text-slate-700">বিলের মাস: </span>
+                  <strong className="font-extrabold text-black">{monthDisplay}</strong>
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-700">তারিখ: </span>
+                  <strong className="font-mono font-bold text-black">
+                    {new Date().toLocaleDateString('bn-BD')}
+                  </strong>
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-700">রসিদ আইডি: </span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {bill.id.slice(0, 12)}
+                  </span>
+                </p>
+              </div>
             </div>
-            <div className="text-right">
-              <p>
-                <span className="text-slate-500">তারিখ:</span>{' '}
-                <span className="font-mono">{new Date().toLocaleDateString('bn-BD')}</span>
-              </p>
-              <p className="mt-0.5">
-                <span className="text-slate-500">মাস:</span>{' '}
-                <strong className="text-blue-800">{monthDisplay}</strong>
-              </p>
-              <p className="mt-0.5">
-                <span className="text-slate-500">মোবাইল:</span>{' '}
-                <span className="font-mono">{bill.tenantPhone || '—'}</span>
-              </p>
-            </div>
-          </div>
 
-          {/* Itemized Bill Table */}
-          <table className="w-full text-xs mt-3 border-collapse">
-            <thead>
-              <tr className="bg-slate-100 border-y border-slate-300 text-slate-700">
-                <th className="py-1.5 px-2 text-left w-8">ক্র.</th>
-                <th className="py-1.5 px-2 text-left">বিবরণ</th>
-                <th className="py-1.5 px-2 text-center">ইউনিট</th>
-                <th className="py-1.5 px-2 text-right">টাকা</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              <tr>
-                <td className="py-1.5 px-2 text-left font-mono">{formatNum(1, useBn)}</td>
-                <td className="py-1.5 px-2 font-medium">মাসিক বাড়ি ভাড়া</td>
-                <td className="py-1.5 px-2 text-center text-slate-500">—</td>
-                <td className="py-1.5 px-2 text-right font-mono font-semibold tabular-nums">
-                  {formatCurrency(bill.rent, useBn)}
-                </td>
-              </tr>
-              <tr>
-                <td className="py-1.5 px-2 text-left font-mono">{formatNum(2, useBn)}</td>
-                <td className="py-1.5 px-2">
-                  <div className="font-medium">নিজস্ব সাব-মিটার বিদ্যুৎ</div>
-                  <div className="text-[10px] text-slate-500 font-mono">
-                    বর্তমান {formatNum(bill.now, useBn)} | পূর্ব {formatNum(bill.prev, useBn)} | @{formatCurrency(bill.rate, useBn)}
-                  </div>
-                </td>
-                <td className="py-1.5 px-2 text-center font-mono font-medium tabular-nums">
-                  {formatNum(bill.units, useBn)} u
-                </td>
-                <td className="py-1.5 px-2 text-right font-mono font-semibold tabular-nums">
-                  {formatCurrency(bill.electricityCost, useBn)}
-                </td>
-              </tr>
-              <tr>
-                <td className="py-1.5 px-2 text-left font-mono">{formatNum(3, useBn)}</td>
-                <td className="py-1.5 px-2">
-                  <div className="font-medium">ডাইনিং সাব-মিটার ভাগ</div>
-                  {matchingShared.length > 0 ? (
-                    <div className="mt-0.5 space-y-0.5 text-[9.5px] sm:text-[10px] text-slate-600 leading-snug">
-                      {matchingShared.map((rec) => {
-                        const roomsList = rec.rooms.map((r) => formatNum(r, useBn)).join(', ');
-                        const roomCount = Math.max(1, rec.rooms.length);
-                        return (
-                          <div key={rec.id} className="space-y-0.5">
-                            <div className="font-medium text-slate-700">
-                              {rec.groupName} · রুম: {roomsList}
-                            </div>
-                            <div className="font-mono">
-                              বর্তমান {formatNum(rec.now, useBn)} − পূর্ব {formatNum(rec.prev, useBn)} = {formatNum(rec.units, useBn)} u × {formatCurrency(rec.rate, useBn)} = {formatCurrency(rec.amount, useBn)}
-                            </div>
-                            <div className="font-mono font-semibold text-slate-700">
-                              সমান ভাগ: {formatCurrency(rec.amount, useBn)} ÷ {formatNum(roomCount, useBn)} রুম = {formatCurrency(rec.perRoomShare, useBn)}/রুম
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="text-[10px] text-slate-500">
-                      {fallbackDiningGroup
-                        ? `${fallbackDiningGroup.label} · রুম: ${fallbackDiningGroup.rooms.map((r) => formatNum(r, useBn)).join(', ')} (${formatNum(fallbackDiningGroup.rooms.length, useBn)} রুমে ভাগ)`
-                        : 'তলার ডাইনিং মিটার অংশ'}
-                    </div>
-                  )}
-                </td>
-                <td className="py-1.5 px-2 text-center font-mono text-[11px] text-slate-700 tabular-nums">
-                  {matchingShared.length === 1
-                    ? `${formatNum(totalSharedDividedUnits, useBn)} u (÷${formatNum(Math.max(1, matchingShared[0].rooms.length), useBn)})`
-                    : matchingShared.length > 1
-                    ? `${formatNum(totalSharedDividedUnits, useBn)} u`
-                    : 'সমান'}
-                </td>
-                <td className="py-1.5 px-2 text-right font-mono font-semibold tabular-nums">
-                  {formatCurrency(bill.sharedElectricity, useBn)}
-                </td>
-              </tr>
-              {bill.other > 0 && (
+            {/* Itemized Bill Table */}
+            <table
+              className={`w-full mt-3 border-collapse ${
+                isA5 ? 'text-sm sm:text-[15px]' : 'text-[13px] sm:text-sm'
+              }`}
+            >
+              <thead>
+                <tr className="bg-slate-200 border-y-2 border-black text-black">
+                  <th className="py-2 px-2 text-left w-8 font-extrabold">ক্র.</th>
+                  <th className="py-2 px-2 text-left font-extrabold">বিবরণ</th>
+                  <th className="py-2 px-2 text-center font-extrabold whitespace-nowrap">ইউনিট</th>
+                  <th className="py-2 px-2 text-right font-extrabold whitespace-nowrap">টাকা</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-400">
                 <tr>
-                  <td className="py-1.5 px-2 text-left font-mono">{formatNum(4, useBn)}</td>
-                  <td className="py-1.5 px-2">
-                    <div className="font-medium">অন্যান্য চার্জ</div>
-                    <div className="text-[10px] text-slate-500">{bill.note || 'পরিচ্ছন্নতা / বিবিধ'}</div>
+                  <td className="py-2.5 px-2 text-left font-mono font-bold align-top">
+                    {formatNum(1, useBn)}
                   </td>
-                  <td className="py-1.5 px-2 text-center text-slate-500">—</td>
-                  <td className="py-1.5 px-2 text-right font-mono font-semibold tabular-nums">
-                    {formatCurrency(bill.other, useBn)}
+                  <td className="py-2.5 px-2 font-bold text-black align-top">
+                    মাসিক ঘর ভাড়া
+                  </td>
+                  <td className="py-2.5 px-2 text-center text-slate-700 font-semibold align-top">
+                    —
+                  </td>
+                  <td className="py-2.5 px-2 text-right font-mono font-extrabold tabular-nums text-black whitespace-nowrap align-top">
+                    {formatCurrency(bill.rent, useBn)}
                   </td>
                 </tr>
-              )}
-            </tbody>
-            <tfoot>
-              <tr className="border-t-2 border-slate-900 bg-slate-50 font-bold">
-                <td colSpan={3} className="py-2 px-2 text-right">সর্বমোট বিল:</td>
-                <td className="py-2 px-2 text-right font-mono text-sm tabular-nums text-slate-900">
-                  {formatCurrency(bill.total, useBn)}
-                </td>
-              </tr>
-            </tfoot>
-          </table>
+                <tr>
+                  <td className="py-2.5 px-2 text-left font-mono font-bold align-top">
+                    {formatNum(2, useBn)}
+                  </td>
+                  <td className="py-2.5 px-2 align-top">
+                    <div className="font-bold text-black">নিজস্ব বিদ্যুৎ বিল</div>
+                    <div
+                      className={`${
+                        isA5 ? 'text-xs sm:text-[13px]' : 'text-xs'
+                      } text-slate-900 font-semibold mt-0.5 leading-snug break-words`}
+                    >
+                      পূর্ব {formatNum(bill.prev, useBn)} → বর্তমান {formatNum(bill.now, useBn)} · @{formatCurrency(bill.rate, useBn)}/ইউনিট
+                    </div>
+                  </td>
+                  <td className="py-2.5 px-2 text-center font-mono font-bold tabular-nums text-black whitespace-nowrap align-top">
+                    {formatNum(bill.units, useBn)} u
+                  </td>
+                  <td className="py-2.5 px-2 text-right font-mono font-extrabold tabular-nums text-black whitespace-nowrap align-top">
+                    {formatCurrency(bill.electricityCost, useBn)}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="py-2.5 px-2 text-left font-mono font-bold align-top">
+                    {formatNum(3, useBn)}
+                  </td>
+                  <td className="py-2.5 px-2 align-top">
+                    <div className="font-bold text-black">ডাইনিং সাবমিটার ভাগ</div>
+                    {matchingShared.length > 0 ? (
+                      <div
+                        className={`mt-1 space-y-1 ${
+                          isA5 ? 'text-xs sm:text-[13px]' : 'text-xs'
+                        } text-slate-900 leading-snug break-words`}
+                      >
+                        {matchingShared.map((rec) => {
+                          const roomsList = rec.rooms.map((r) => formatNum(r, useBn)).join(', ');
+                          const roomCount = Math.max(1, rec.rooms.length);
+                          return (
+                            <div key={rec.id} className="space-y-0.5">
+                              <div className="font-bold text-black">
+                                {rec.groupName} · রুম: {roomsList}
+                              </div>
+                              <div className="font-semibold">
+                                {formatNum(rec.prev, useBn)} → {formatNum(rec.now, useBn)} = {formatNum(rec.units, useBn)} u × {formatCurrency(rec.rate, useBn)} = {formatCurrency(rec.amount, useBn)}
+                              </div>
+                              <div className="font-bold text-black">
+                                সমান ভাগ: ÷ {formatNum(roomCount, useBn)} রুম = {formatCurrency(rec.perRoomShare, useBn)}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div
+                        className={`${
+                          isA5 ? 'text-xs sm:text-[13px]' : 'text-xs'
+                        } text-slate-800 font-semibold mt-0.5`}
+                      >
+                        {fallbackDiningGroup
+                          ? `${fallbackDiningGroup.label} · রুম: ${fallbackDiningGroup.rooms.map((r) => formatNum(r, useBn)).join(', ')} (${formatNum(fallbackDiningGroup.rooms.length, useBn)} রুমে ভাগ)`
+                          : 'তলার ডাইনিং মিটার অংশ'}
+                      </div>
+                    )}
+                  </td>
+                  <td className="py-2.5 px-2 text-center font-mono font-bold text-black tabular-nums whitespace-nowrap align-top">
+                    {matchingShared.length === 1
+                      ? `${formatNum(totalSharedDividedUnits, useBn)} u`
+                      : matchingShared.length > 1
+                      ? `${formatNum(totalSharedDividedUnits, useBn)} u`
+                      : 'সমান'}
+                  </td>
+                  <td className="py-2.5 px-2 text-right font-mono font-extrabold tabular-nums text-black whitespace-nowrap align-top">
+                    {formatCurrency(bill.sharedElectricity, useBn)}
+                  </td>
+                </tr>
+                {bill.other > 0 && (
+                  <tr>
+                    <td className="py-2.5 px-2 text-left font-mono font-bold align-top">
+                      {formatNum(4, useBn)}
+                    </td>
+                    <td className="py-2.5 px-2 align-top">
+                      <div className="font-bold text-black">অন্যান্য চার্জ</div>
+                      <div className={`${isA5 ? 'text-xs sm:text-[13px]' : 'text-xs'} text-slate-800 font-semibold break-words`}>
+                        {bill.note || 'পরিচ্ছন্নতা / বিবিধ'}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-2 text-center text-slate-700 font-semibold align-top">
+                      —
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono font-extrabold tabular-nums text-black whitespace-nowrap align-top">
+                      {formatCurrency(bill.other, useBn)}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+              <tfoot>
+                <tr className="border-t-2 border-b-2 border-black bg-slate-100">
+                  <td
+                    colSpan={3}
+                    className={`py-2.5 px-2 text-right font-extrabold text-black ${
+                      isA5 ? 'text-base sm:text-lg' : 'text-sm sm:text-base'
+                    }`}
+                  >
+                    সর্বমোট বিল:
+                  </td>
+                  <td
+                    className={`py-2.5 px-2 text-right font-mono font-extrabold tabular-nums text-black whitespace-nowrap ${
+                      isA5 ? 'text-xl sm:text-2xl' : 'text-lg sm:text-xl'
+                    }`}
+                  >
+                    {formatCurrency(bill.total, useBn)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
 
-          {/* Optional Tenant Notice when present without Other charge */}
-          {bill.other <= 0 && bill.note && bill.note.trim() && (
-            <div className="mt-2 text-[10.5px] text-slate-700 bg-amber-50/70 px-2 py-1.5 rounded border border-amber-200">
-              <strong className="text-slate-900">নোটিশ: </strong>
-              <span>{bill.note}</span>
-            </div>
-          )}
-
-          {/* In Words */}
-          <div className="mt-2.5 text-[11px] text-slate-600 bg-slate-50 p-2 rounded border border-slate-200">
-            <span>কথায়: </span>
-            <strong className="text-slate-800">{amountInBengaliWords(bill.total)}</strong>
-          </div>
-
-          {/* Signatures */}
-          <div className="mt-10 pt-3 flex justify-between items-end text-[11px]">
-            <div className="text-center">
-              <div className="w-32 border-t border-dashed border-slate-600 pt-1">
-                ভাড়াটিয়ার স্বাক্ষর
+            {/* Paid / Due Breakdown Strip */}
+            <div
+              className={`mt-2.5 grid grid-cols-2 gap-2 ${
+                isA5 ? 'text-sm' : 'text-xs sm:text-[13px]'
+              } font-bold border border-slate-800 rounded p-2 bg-slate-50`}
+            >
+              <div>
+                <span className="text-slate-700">জমা: </span>
+                <span className="font-mono text-emerald-900 tabular-nums">
+                  {formatCurrency(bill.paid, useBn)}
+                </span>
+              </div>
+              <div className="text-right">
+                <span className="text-slate-700">বকেয়া: </span>
+                <span
+                  className={`font-mono tabular-nums ${
+                    bill.due > 0 ? 'text-rose-900' : 'text-emerald-900'
+                  }`}
+                >
+                  {formatCurrency(bill.due, useBn)}
+                </span>
               </div>
             </div>
-            <div className="text-center">
-              <div className="w-36 border-t border-dashed border-slate-600 pt-1 font-medium">
-                {settings.landlordTitle && !settings.landlordTitle.includes('পরিচালক') ? settings.landlordTitle : 'কর্তৃপক্ষ'} স্বাক্ষর
+
+            {/* Optional Tenant Notice */}
+            {bill.other <= 0 && bill.note && bill.note.trim() && (
+              <div
+                className={`mt-2.5 ${
+                  isA5 ? 'text-sm' : 'text-xs sm:text-[13px]'
+                } text-black font-semibold bg-amber-50 px-2.5 py-2 rounded border-2 border-amber-500 break-words leading-snug`}
+              >
+                <strong className="font-extrabold">নোটিশ: </strong>
+                <span>{bill.note}</span>
               </div>
-              <div className="text-[9.5px] text-slate-500 mt-0.5">
-                {settings.landlordName} ({settings.landlordPhone || SUPPORT_PHONES_DISPLAY})
+            )}
+
+            {/* In Words */}
+            <div
+              className={`mt-2.5 ${
+                isA5 ? 'text-sm' : 'text-xs sm:text-[13px]'
+              } text-slate-900 bg-slate-50 px-2.5 py-2 rounded border border-slate-500 break-words`}
+            >
+              <span className="font-semibold">কথায়: </span>
+              <strong className="font-extrabold text-black">
+                {amountInBengaliWords(bill.total)}
+              </strong>
+            </div>
+
+            {/* Signatures */}
+            <div
+              className={`${
+                isA5 ? 'mt-12 text-sm' : 'mt-9 text-xs sm:text-[13px]'
+              } pt-2 flex justify-between items-end gap-4 font-bold text-black`}
+            >
+              <div className="text-center">
+                <div className="w-28 sm:w-32 border-t-2 border-dashed border-black pt-1">
+                  ভাড়াটিয়ার স্বাক্ষর
+                </div>
+              </div>
+              <div className="text-center">
+                <div className="w-32 sm:w-36 border-t-2 border-dashed border-black pt-1">
+                  {settings.landlordTitle && !settings.landlordTitle.includes('পরিচালক')
+                    ? settings.landlordTitle
+                    : 'কর্তৃপক্ষ'}{' '}
+                  স্বাক্ষর
+                </div>
+                <div className={`${isA5 ? 'text-xs' : 'text-[11px]'} text-slate-800 font-semibold mt-0.5`}>
+                  {settings.landlordName} ({settings.landlordPhone || SUPPORT_PHONES_DISPLAY})
+                </div>
               </div>
             </div>
           </div>
@@ -489,7 +665,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={handleSaveA6ToGallery}
+                onClick={handleSaveToGallery}
                 disabled={downloadingImage}
                 className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
               >
@@ -498,12 +674,12 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
               </button>
               <button
                 type="button"
-                onClick={handleDownloadA6Pdf}
+                onClick={handleDownloadPdf}
                 disabled={downloadingPdf}
                 className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg"
               >
                 <FileDown className="w-3.5 h-3.5" />
-                <span>{downloadingPdf ? 'ডাউনলোড হচ্ছে...' : 'A6 PDF ডাউনলোড'}</span>
+                <span>{downloadingPdf ? 'ডাউনলোড হচ্ছে...' : `${paperLabel} PDF ডাউনলোড`}</span>
               </button>
               <a
                 href={whatsappShareUrl}

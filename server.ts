@@ -77,16 +77,94 @@ function hashPinScrypt(pin: string, existingSalt?: string): { salt: string; hash
   return { salt, hash };
 }
 
+interface SharedAdminStored {
+  id: string;
+  label: string;
+  note?: string;
+  pinHash: string;
+  pinSalt: string;
+  status: 'pending' | 'approved' | 'suspended' | 'revoked';
+  createdAt: string;
+  updatedAt: string;
+  approvedAt?: string | null;
+  revokedAt?: string | null;
+  lastLoginAt?: string | null;
+}
+
+interface TenantPinStored {
+  roomId: string;
+  roomNo: number;
+  pinHash: string;
+  pinSalt: string;
+  status: 'active' | 'revoked';
+  updatedAt: string;
+}
+
+// In-memory brute-force lockout tracker (5 failed attempts -> 15-minute lock)
+const MAX_AUTH_ATTEMPTS = 5;
+const LOCK_DURATION_MS = 15 * 60 * 1000;
+const authAttemptsMap = new Map<string, { count: number; lockedUntil: number }>();
+
+function getClientAttemptKey(req: Request, scope: string, id = ''): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip = fwd || req.socket?.remoteAddress || 'local';
+  return `${scope}:${ip}:${id}`;
+}
+
+function checkRateLimit(key: string): { allowed: boolean; retryAfterSec?: number } {
+  const entry = authAttemptsMap.get(key);
+  if (!entry) return { allowed: true };
+  if (entry.lockedUntil && entry.lockedUntil > Date.now()) {
+    return { allowed: false, retryAfterSec: Math.ceil((entry.lockedUntil - Date.now()) / 1000) };
+  }
+  if (entry.lockedUntil && entry.lockedUntil <= Date.now()) {
+    authAttemptsMap.delete(key);
+  }
+  return { allowed: true };
+}
+
+function recordAuthFailure(key: string): { locked: boolean; remaining: number } {
+  const cur = authAttemptsMap.get(key) || { count: 0, lockedUntil: 0 };
+  const nextCount = cur.count + 1;
+  if (nextCount >= MAX_AUTH_ATTEMPTS) {
+    authAttemptsMap.set(key, { count: nextCount, lockedUntil: Date.now() + LOCK_DURATION_MS });
+    return { locked: true, remaining: 0 };
+  }
+  authAttemptsMap.set(key, { count: nextCount, lockedUntil: 0 });
+  return { locked: false, remaining: Math.max(0, MAX_AUTH_ATTEMPTS - nextCount) };
+}
+
+function resetAuthFailure(key: string) {
+  authAttemptsMap.delete(key);
+}
+
+function saveSecuritySettings(data: any) {
+  fs.writeFileSync(SECURITY_FILE, JSON.stringify(data, null, 2), 'utf-8');
+}
+
 function getSecuritySettings() {
   if (fs.existsSync(SECURITY_FILE)) {
     try {
       const data = JSON.parse(fs.readFileSync(SECURITY_FILE, 'utf-8'));
+      let changed = false;
       if (!data.sessionSecret) {
         data.sessionSecret = crypto.randomBytes(32).toString('hex');
-        fs.writeFileSync(SECURITY_FILE, JSON.stringify(data, null, 2), 'utf-8');
+        changed = true;
       }
       if (!data.role || String(data.role).includes('পরিচালক')) {
         data.role = 'কর্তৃপক্ষ';
+        changed = true;
+      }
+      if (!data.sharedAdmins || typeof data.sharedAdmins !== 'object') {
+        data.sharedAdmins = {};
+        changed = true;
+      }
+      if (!data.tenantPins || typeof data.tenantPins !== 'object') {
+        data.tenantPins = {};
+        changed = true;
+      }
+      if (changed) {
+        saveSecuritySettings(data);
       }
       return data;
     } catch (e) {
@@ -97,9 +175,11 @@ function getSecuritySettings() {
     ownerName: 'হৃদয়',
     role: 'কর্তৃপক্ষ',
     sessionSecret: crypto.randomBytes(32).toString('hex'),
+    sharedAdmins: {},
+    tenantPins: {},
     lastPinChange: new Date().toISOString(),
   };
-  fs.writeFileSync(SECURITY_FILE, JSON.stringify(defaultSecurity, null, 2), 'utf-8');
+  saveSecuritySettings(defaultSecurity);
   return defaultSecurity;
 }
 
@@ -269,10 +349,51 @@ function verifyAdminToken(rawToken?: string): boolean {
   }
 }
 
-function signTenantToken(roomNo: number): string {
+function signSharedAdminToken(viewerId: string): string {
+  const security = getSecuritySettings();
+  const exp = Date.now() + 7 * 24 * 60 * 60 * 1000; // 7 days
+  const payload = Buffer.from(JSON.stringify({ role: 'shared_admin', viewerId, exp })).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', String(security.sessionSecret))
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySharedAdminToken(req: Request): SharedAdminStored | null {
+  const raw = String(req.headers['x-shared-admin-token'] || '').trim();
+  if (!raw || !raw.includes('.')) return null;
+  const [payload, sig] = raw.split('.');
+  if (!payload || !sig) return null;
+  try {
+    const security = getSecuritySettings();
+    const expected = crypto
+      .createHmac('sha256', String(security.sessionSecret))
+      .update(payload)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'));
+    if (!parsed || parsed.role !== 'shared_admin' || !parsed.viewerId || !parsed.exp || parsed.exp < Date.now()) {
+      return null;
+    }
+    const rec = security.sharedAdmins?.[String(parsed.viewerId)] as SharedAdminStored | undefined;
+    if (!rec || rec.status !== 'approved') {
+      return null;
+    }
+    return rec;
+  } catch {
+    return null;
+  }
+}
+
+function signTenantToken(roomNo: number, authType: 'approval' | 'pin' = 'approval'): string {
   const security = getSecuritySettings();
   const exp = Date.now() + 30 * 24 * 60 * 60 * 1000;
-  const payload = Buffer.from(JSON.stringify({ roomNo, exp })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ role: 'tenant', roomNo, authType, exp })).toString('base64url');
   const sig = crypto
     .createHmac('sha256', String(security.sessionSecret))
     .update(payload)
@@ -300,6 +421,13 @@ function verifyTenantToken(req: Request): number | null {
     if (!parsed || typeof parsed.roomNo !== 'number' || !parsed.exp || parsed.exp < Date.now()) {
       return null;
     }
+    if (parsed.authType === 'pin') {
+      const pinRec = security.tenantPins?.[String(parsed.roomNo)] as TenantPinStored | undefined;
+      if (!pinRec || pinRec.status !== 'active') {
+        return null;
+      }
+      return parsed.roomNo;
+    }
     const db = getDatabase();
     const approval = (db.loginApprovals || []).find((a: any) => Number(a.roomNo) === parsed.roomNo);
     if (!approval || approval.status !== 'approved') {
@@ -309,6 +437,31 @@ function verifyTenantToken(req: Request): number | null {
   } catch {
     return null;
   }
+}
+
+function sanitizeSharedAdminForApi(rec: SharedAdminStored) {
+  return {
+    id: rec.id,
+    label: rec.label,
+    note: rec.note || '',
+    status: rec.status,
+    hasPin: Boolean(rec.pinHash && rec.pinSalt),
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+    approvedAt: rec.approvedAt || null,
+    revokedAt: rec.revokedAt || null,
+    lastLoginAt: rec.lastLoginAt || null,
+  };
+}
+
+function sanitizeTenantPinForApi(rec: TenantPinStored) {
+  return {
+    roomId: rec.roomId || `room-${rec.roomNo}`,
+    roomNo: Number(rec.roomNo),
+    status: rec.status,
+    hasPin: Boolean(rec.pinHash && rec.pinSalt),
+    updatedAt: rec.updatedAt,
+  };
 }
 
 // Helper to check if request is authenticated as Authority Hridoy via PIN or signed adminToken
@@ -369,29 +522,28 @@ function sanitizeDatabaseForGuest(db: any) {
 }
 
 function sanitizeDatabaseForTenant(db: any, roomNo: number) {
-  const defaultRate = db?.settings?.defaultUnitRate ?? 12;
   return {
-    rooms: (db.rooms || []).map((r: any) => {
-      if (Number(r.no) === roomNo) {
-        return r;
-      }
-      return {
-        id: r.id,
-        no: Number(r.no),
-        floor: Number(r.floor) || ROOM_FLOOR_MAP[Number(r.no)] || 2,
-        name: r.isOccupied ? (r.name || `রুম ${r.no}`) : '',
-        phone: '',
-        rent: 0,
-        rate: defaultRate,
-        isOccupied: Boolean(r.isOccupied),
-        notes: '',
-      };
-    }),
-    shared: db.shared || [],
+    rooms: (db.rooms || []).filter((r: any) => Number(r.no) === roomNo),
+    shared: (db.shared || []).filter(
+      (s: any) => Array.isArray(s.rooms) && s.rooms.map(Number).includes(roomNo)
+    ),
     bills: (db.bills || []).filter((b: any) => Number(b.roomNo) === roomNo),
     payments: (db.payments || []).filter((p: any) => Number(p.roomNo) === roomNo),
     loginApprovals: (db.loginApprovals || []).filter((a: any) => Number(a.roomNo) === roomNo),
     complaints: (db.complaints || []).filter((c: any) => Number(c.roomNo) === roomNo),
+    settings: db.settings,
+    lastUpdated: db.lastUpdated,
+  };
+}
+
+function sanitizeDatabaseForSharedAdmin(db: any) {
+  return {
+    rooms: db.rooms || [],
+    shared: db.shared || [],
+    bills: db.bills || [],
+    payments: db.payments || [],
+    loginApprovals: db.loginApprovals || [],
+    complaints: db.complaints || [],
     settings: db.settings,
     lastUpdated: db.lastUpdated,
   };
@@ -426,7 +578,7 @@ app.get('/api/events', (req: Request, res: Response) => {
   });
 });
 
-// 1. Get Live Database (strictly scoped by role: Full for Admin, Room-scoped for Approved Tenant, Non-PII for Guest)
+// 1. Get Live Database (strictly scoped by role: Full for Main Admin, Read-only Full for Approved Shared Admin, Own-Room for Tenant, Non-PII for Guest)
 app.get('/api/database', async (req: Request, res: Response) => {
   const db = getDatabase();
   const isOwner = await isOwnerRequestAsync(req);
@@ -434,7 +586,23 @@ app.get('/api/database', async (req: Request, res: Response) => {
     return res.json({
       database: db,
       isOwner: true,
+      readOnly: false,
       accessScope: 'admin',
+      lastUpdated: db.lastUpdated || new Date().toISOString(),
+      ownerName: 'হৃদয়',
+      role: 'কর্তৃপক্ষ',
+    });
+  }
+
+  const sharedViewer = verifySharedAdminToken(req);
+  if (sharedViewer) {
+    return res.json({
+      database: sanitizeDatabaseForSharedAdmin(db),
+      isOwner: false,
+      readOnly: true,
+      accessScope: 'shared_admin',
+      viewerId: sharedViewer.id,
+      viewerLabel: sharedViewer.label,
       lastUpdated: db.lastUpdated || new Date().toISOString(),
       ownerName: 'হৃদয়',
       role: 'কর্তৃপক্ষ',
@@ -446,6 +614,7 @@ app.get('/api/database', async (req: Request, res: Response) => {
     return res.json({
       database: sanitizeDatabaseForTenant(db, tenantRoomNo),
       isOwner: false,
+      readOnly: true,
       accessScope: 'tenant',
       roomNo: tenantRoomNo,
       lastUpdated: db.lastUpdated || new Date().toISOString(),
@@ -457,6 +626,7 @@ app.get('/api/database', async (req: Request, res: Response) => {
   return res.json({
     database: sanitizeDatabaseForGuest(db),
     isOwner: false,
+    readOnly: true,
     accessScope: 'guest',
     lastUpdated: db.lastUpdated || new Date().toISOString(),
     ownerName: 'হৃদয়',
@@ -464,15 +634,18 @@ app.get('/api/database', async (req: Request, res: Response) => {
   });
 });
 
-// 2. Save / Update Database (Permanent persistence ONLY for Authenticated Director Hridoy)
+// 2. Save / Update Database (Permanent persistence ONLY for Authenticated Main Admin Hridoy)
 app.post('/api/database', async (req: Request, res: Response) => {
   const { database, adminPin, allowFullRoomUpdate } = req.body;
   const isAuthorizedAdmin = await isOwnerRequestAsync(req, adminPin);
 
   if (!isAuthorizedAdmin) {
-    return res.status(401).json({
+    const isReadOnlyRole = Boolean(verifySharedAdminToken(req) || verifyTenantToken(req));
+    return res.status(isReadOnlyRole ? 403 : 401).json({
       success: false,
-      error: 'ডাটাবেজ সংরক্ষণ করার জন্য বৈধ এডমিন অনুমোদন প্রয়োজন।',
+      error: isReadOnlyRole
+        ? 'আপনার অ্যাকাউন্টটি শুধু দর্শন (Read-Only) মোডে আছে। কোনো তথ্য পরিবর্তন করার অনুমতি নেই।'
+        : 'ডাটাবেজ সংরক্ষণ করার জন্য বৈধ এডমিন অনুমোদন প্রয়োজন।',
     });
   }
 
@@ -645,7 +818,7 @@ app.post('/api/auth/setup-pin', (req: Request, res: Response) => {
   security.adminPinHash = hash;
   security.adminPinSalt = salt;
   security.lastPinChange = new Date().toISOString();
-  fs.writeFileSync(SECURITY_FILE, JSON.stringify(security, null, 2), 'utf-8');
+  saveSecuritySettings(security);
   return res.json({
     success: true,
     role: 'admin',
@@ -653,6 +826,378 @@ app.post('/api/auth/setup-pin', (req: Request, res: Response) => {
     title: security.role || 'কর্তৃপক্ষ',
     adminToken: signAdminToken(),
   });
+});
+
+// --- 3b. Shared Admin (Read-Only Viewer) PIN Auth & Main Admin Management ---
+app.post('/api/auth/shared-admin-login', (req: Request, res: Response) => {
+  const cleanPin = normalizeDigits(req.body?.pin || '');
+  const labelOrId = String(req.body?.labelOrId || '').trim().toLowerCase();
+  if (cleanPin.length < 4) {
+    return res.status(400).json({
+      success: false,
+      error: 'অনুগ্রহ করে কমপক্ষে ৪ সংখ্যার ভিউয়ার পিন দিন।',
+    });
+  }
+
+  const rlKey = getClientAttemptKey(req, 'shared_admin');
+  const rl = checkRateLimit(rlKey);
+  if (!rl.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: `অনেকবার ভুল পিন দেওয়া হয়েছে। অনুগ্রহ করে ${Math.ceil((rl.retryAfterSec || 60) / 60)} মিনিট পর আবার চেষ্টা করুন।`,
+    });
+  }
+
+  const security = getSecuritySettings();
+  const entries = Object.values(security.sharedAdmins || {}) as SharedAdminStored[];
+  const candidates = labelOrId
+    ? entries.filter(
+        (v) => v.id.toLowerCase() === labelOrId || v.label.toLowerCase() === labelOrId
+      )
+    : entries;
+
+  let matched: SharedAdminStored | null = null;
+  for (const viewer of candidates) {
+    if (!viewer.pinSalt || !viewer.pinHash) continue;
+    const computed = hashPinScrypt(cleanPin, viewer.pinSalt).hash;
+    if (timingSafeCompare(computed, viewer.pinHash)) {
+      matched = viewer;
+      break;
+    }
+  }
+
+  if (!matched) {
+    const fail = recordAuthFailure(rlKey);
+    return res.status(401).json({
+      success: false,
+      error: fail.locked
+        ? 'অনেকবার ভুল পিন দেওয়া হয়েছে। ১৫ মিনিটের জন্য লগইন লক করা হয়েছে।'
+        : 'ভুল ভিউয়ার পিন! সঠিক পিন দিয়ে আবার চেষ্টা করুন।',
+    });
+  }
+
+  if (matched.status !== 'approved') {
+    const statusMsg =
+      matched.status === 'pending'
+        ? 'আপনার শেয়ার অ্যাডমিন অ্যাকাউন্টটি এখনও মূল এডমিনের অনুমোদনের অপেক্ষায় আছে।'
+        : matched.status === 'suspended'
+        ? 'আপনার শেয়ার অ্যাডমিন অ্যাকাউন্টটি সাময়িকভাবে স্থগিত করা হয়েছে।'
+        : 'আপনার শেয়ার অ্যাডমিন প্রবেশাধিকার বাতিল করা হয়েছে।';
+    return res.status(403).json({
+      success: false,
+      status: matched.status,
+      error: statusMsg,
+    });
+  }
+
+  resetAuthFailure(rlKey);
+  matched.lastLoginAt = new Date().toISOString();
+  security.sharedAdmins[matched.id] = matched;
+  saveSecuritySettings(security);
+
+  return res.json({
+    success: true,
+    role: 'shared_admin',
+    readOnly: true,
+    sharedAdminToken: signSharedAdminToken(matched.id),
+    viewer: sanitizeSharedAdminForApi(matched),
+  });
+});
+
+app.get('/api/shared-admins', async (req: Request, res: Response) => {
+  if (!(await isOwnerRequestAsync(req))) {
+    return res.status(401).json({
+      success: false,
+      error: 'শুধুমাত্র মূল এডমিন এই তালিকা দেখতে পারবেন।',
+    });
+  }
+  const security = getSecuritySettings();
+  const list = (Object.values(security.sharedAdmins || {}) as SharedAdminStored[])
+    .map(sanitizeSharedAdminForApi)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return res.json({ success: true, sharedAdmins: list });
+});
+
+app.post('/api/shared-admins', async (req: Request, res: Response) => {
+  if (!(await isOwnerRequestAsync(req))) {
+    return res.status(401).json({
+      success: false,
+      error: 'শুধুমাত্র মূল এডমিন শেয়ার অ্যাডমিন তৈরি করতে পারবেন।',
+    });
+  }
+  const label = String(req.body?.label || '').trim().slice(0, 80);
+  const note = String(req.body?.note || '').trim().slice(0, 200);
+  const cleanPin = normalizeDigits(req.body?.pin || '');
+  const autoApprove = Boolean(req.body?.autoApprove);
+
+  if (!label) {
+    return res.status(400).json({ success: false, error: 'ভিউয়ারের নাম লিখুন।' });
+  }
+  if (cleanPin.length < 4 || cleanPin.length > 10) {
+    return res.status(400).json({
+      success: false,
+      error: 'ভিউয়ার পিন ৪ থেকে ১০ সংখ্যার হতে হবে।',
+    });
+  }
+
+  const security = getSecuritySettings();
+  if (verifyServerAdminPin(cleanPin, security)) {
+    return res.status(409).json({
+      success: false,
+      error: 'ভিউয়ার পিন মূল এডমিন পিনের সাথে মিলতে পারবে না। ভিন্ন পিন দিন।',
+    });
+  }
+  const existing = Object.values(security.sharedAdmins || {}) as SharedAdminStored[];
+  for (const v of existing) {
+    if (v.pinSalt && v.pinHash && timingSafeCompare(hashPinScrypt(cleanPin, v.pinSalt).hash, v.pinHash)) {
+      return res.status(409).json({
+        success: false,
+        error: 'এই পিনটি ইতোমধ্যে অন্য একজন শেয়ার অ্যাডমিনের জন্য ব্যবহৃত হচ্ছে। ভিন্ন পিন দিন।',
+      });
+    }
+  }
+
+  const id = `viewer-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const nowIso = new Date().toISOString();
+  const { salt, hash } = hashPinScrypt(cleanPin);
+  const rec: SharedAdminStored = {
+    id,
+    label,
+    note,
+    pinHash: hash,
+    pinSalt: salt,
+    status: autoApprove ? 'approved' : 'pending',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    approvedAt: autoApprove ? nowIso : null,
+    revokedAt: null,
+    lastLoginAt: null,
+  };
+  security.sharedAdmins[id] = rec;
+  saveSecuritySettings(security);
+  return res.json({ success: true, viewer: sanitizeSharedAdminForApi(rec) });
+});
+
+app.patch('/api/shared-admins/:id', async (req: Request, res: Response) => {
+  if (!(await isOwnerRequestAsync(req))) {
+    return res.status(401).json({
+      success: false,
+      error: 'শুধুমাত্র মূল এডমিন অনুমতি পরিবর্তন করতে পারবেন।',
+    });
+  }
+  const id = String(req.params.id || '').trim();
+  const security = getSecuritySettings();
+  const rec = security.sharedAdmins?.[id] as SharedAdminStored | undefined;
+  if (!rec) {
+    return res.status(404).json({ success: false, error: 'শেয়ার অ্যাডমিন খুঁজে পাওয়া যায়নি।' });
+  }
+
+  const nowIso = new Date().toISOString();
+  if (typeof req.body?.label === 'string' && req.body.label.trim()) {
+    rec.label = req.body.label.trim().slice(0, 80);
+  }
+  if (typeof req.body?.note === 'string') {
+    rec.note = req.body.note.trim().slice(0, 200);
+  }
+  if (req.body?.status && ['pending', 'approved', 'suspended', 'revoked'].includes(req.body.status)) {
+    rec.status = req.body.status;
+    if (req.body.status === 'approved') rec.approvedAt = nowIso;
+    if (req.body.status === 'revoked') rec.revokedAt = nowIso;
+  }
+  if (req.body?.newPin !== undefined && String(req.body.newPin).trim() !== '') {
+    const cleanPin = normalizeDigits(req.body.newPin);
+    if (cleanPin.length < 4 || cleanPin.length > 10) {
+      return res.status(400).json({
+        success: false,
+        error: 'নতুন পিন ৪ থেকে ১০ সংখ্যার হতে হবে।',
+      });
+    }
+    if (verifyServerAdminPin(cleanPin, security)) {
+      return res.status(409).json({
+        success: false,
+        error: 'ভিউয়ার পিন মূল এডমিন পিনের সাথে মিলতে পারবে না।',
+      });
+    }
+    const others = Object.values(security.sharedAdmins || {}) as SharedAdminStored[];
+    for (const v of others) {
+      if (v.id === id) continue;
+      if (v.pinSalt && v.pinHash && timingSafeCompare(hashPinScrypt(cleanPin, v.pinSalt).hash, v.pinHash)) {
+        return res.status(409).json({
+          success: false,
+          error: 'এই পিনটি অন্য একজন শেয়ার অ্যাডমিনের জন্য ব্যবহৃত হচ্ছে।',
+        });
+      }
+    }
+    const { salt, hash } = hashPinScrypt(cleanPin);
+    rec.pinSalt = salt;
+    rec.pinHash = hash;
+  }
+
+  rec.updatedAt = nowIso;
+  security.sharedAdmins[id] = rec;
+  saveSecuritySettings(security);
+  return res.json({ success: true, viewer: sanitizeSharedAdminForApi(rec) });
+});
+
+// --- 3c. Tenant Room Number + Unique Room PIN Auth & Main Admin Management ---
+app.post('/api/auth/tenant-pin-login', (req: Request, res: Response) => {
+  const roomNo = parseInt(String(req.body?.roomNo || ''), 10);
+  const cleanPin = normalizeDigits(req.body?.pin || '');
+  if (isNaN(roomNo) || roomNo < 1 || roomNo > 35) {
+    return res.status(400).json({
+      success: false,
+      error: 'অনুগ্রহ করে ১ থেকে ৩৫ এর মধ্যে সঠিক রুম নম্বর নির্বাচন করুন।',
+    });
+  }
+  if (cleanPin.length < 4) {
+    return res.status(400).json({
+      success: false,
+      error: 'অনুগ্রহ করে কমপক্ষে ৪ সংখ্যার রুম পিন দিন।',
+    });
+  }
+
+  const rlKey = getClientAttemptKey(req, 'tenant_pin', String(roomNo));
+  const rl = checkRateLimit(rlKey);
+  if (!rl.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: `এই রুমে অনেকবার ভুল পিন দেওয়া হয়েছে। ${Math.ceil((rl.retryAfterSec || 60) / 60)} মিনিট পর আবার চেষ্টা করুন।`,
+    });
+  }
+
+  const security = getSecuritySettings();
+  const pinRec = security.tenantPins?.[String(roomNo)] as TenantPinStored | undefined;
+  if (!pinRec || !pinRec.pinHash || !pinRec.pinSalt) {
+    return res.status(404).json({
+      success: false,
+      error: `রুম ${roomNo}-এর জন্য এখনো কোনো লগইন পিন সেট করা হয়নি। মূল এডমিন (হৃদয়)-এর সাথে যোগাযোগ করুন।`,
+    });
+  }
+  if (pinRec.status !== 'active') {
+    return res.status(403).json({
+      success: false,
+      error: `রুম ${roomNo}-এর লগইন পিন বাতিল (Revoked) করা হয়েছে। নতুন পিনের জন্য এডমিনের সাথে যোগাযোগ করুন।`,
+    });
+  }
+
+  const computed = hashPinScrypt(cleanPin, pinRec.pinSalt).hash;
+  if (!timingSafeCompare(computed, pinRec.pinHash)) {
+    const fail = recordAuthFailure(rlKey);
+    return res.status(401).json({
+      success: false,
+      error: fail.locked
+        ? `রুম ${roomNo}-এ অনেকবার ভুল পিন দেওয়া হয়েছে। ১৫ মিনিটের জন্য লগইন লক করা হয়েছে।`
+        : 'ভুল রুম পিন! সঠিক পিন দিয়ে আবার চেষ্টা করুন।',
+    });
+  }
+
+  resetAuthFailure(rlKey);
+  const db = getDatabase();
+  const room = db.rooms.find((r: any) => Number(r.no) === roomNo) || {
+    id: `room-${roomNo}`,
+    no: roomNo,
+    floor: ROOM_FLOOR_MAP[roomNo] || 2,
+    name: `রুম ${roomNo}-এর ভাড়াটিয়া`,
+    phone: '',
+    rent: 0,
+    rate: 12,
+    isOccupied: false,
+  };
+
+  return res.json({
+    success: true,
+    role: 'tenant',
+    readOnly: true,
+    tenantToken: signTenantToken(roomNo, 'pin'),
+    user: {
+      roomNo: room.no,
+      roomId: room.id,
+      floor: room.floor,
+      name: room.name || `রুম ${room.no}-এর ভাড়াটিয়া`,
+      phone: room.phone || '',
+      rent: room.rent || 0,
+      isOccupied: Boolean(room.isOccupied),
+    },
+  });
+});
+
+app.get('/api/tenant-pins', async (req: Request, res: Response) => {
+  if (!(await isOwnerRequestAsync(req))) {
+    return res.status(401).json({
+      success: false,
+      error: 'শুধুমাত্র মূল এডমিন রুম পিনের অবস্থা দেখতে পারবেন।',
+    });
+  }
+  const security = getSecuritySettings();
+  const list = (Object.values(security.tenantPins || {}) as TenantPinStored[])
+    .map(sanitizeTenantPinForApi)
+    .sort((a, b) => a.roomNo - b.roomNo);
+  return res.json({ success: true, tenantPins: list });
+});
+
+app.post('/api/tenant-pins/:roomNo', async (req: Request, res: Response) => {
+  if (!(await isOwnerRequestAsync(req))) {
+    return res.status(401).json({
+      success: false,
+      error: 'শুধুমাত্র মূল এডমিন ভাড়াটিয়ার রুম পিন সেট করতে পারবেন।',
+    });
+  }
+  const roomNo = parseInt(String(req.params.roomNo || ''), 10);
+  const cleanPin = normalizeDigits(req.body?.pin || '');
+  if (isNaN(roomNo) || roomNo < 1 || roomNo > 35) {
+    return res.status(400).json({ success: false, error: 'সঠিক রুম নম্বর দিন (১-৩৫)।' });
+  }
+  if (cleanPin.length < 4 || cleanPin.length > 10) {
+    return res.status(400).json({ success: false, error: 'রুম পিন ৪ থেকে ১০ সংখ্যার হতে হবে।' });
+  }
+
+  const security = getSecuritySettings();
+  const { salt, hash } = hashPinScrypt(cleanPin);
+  const rec: TenantPinStored = {
+    roomId: `room-${roomNo}`,
+    roomNo,
+    pinHash: hash,
+    pinSalt: salt,
+    status: 'active',
+    updatedAt: new Date().toISOString(),
+  };
+  security.tenantPins[String(roomNo)] = rec;
+  saveSecuritySettings(security);
+  // Clear lockouts for this room across tracked keys
+  for (const key of Array.from(authAttemptsMap.keys())) {
+    if (key.startsWith('tenant_pin:') && key.endsWith(`:${roomNo}`)) {
+      authAttemptsMap.delete(key);
+    }
+  }
+  return res.json({ success: true, tenantPin: sanitizeTenantPinForApi(rec) });
+});
+
+app.post('/api/tenant-pins/:roomNo/revoke', async (req: Request, res: Response) => {
+  if (!(await isOwnerRequestAsync(req))) {
+    return res.status(401).json({
+      success: false,
+      error: 'শুধুমাত্র মূল এডমিন রুম পিন বাতিল করতে পারবেন।',
+    });
+  }
+  const roomNo = parseInt(String(req.params.roomNo || ''), 10);
+  if (isNaN(roomNo) || roomNo < 1 || roomNo > 35) {
+    return res.status(400).json({ success: false, error: 'সঠিক রুম নম্বর দিন (১-৩৫)।' });
+  }
+  const security = getSecuritySettings();
+  const existing = security.tenantPins?.[String(roomNo)] as TenantPinStored | undefined;
+  const rec: TenantPinStored = existing
+    ? { ...existing, status: 'revoked', updatedAt: new Date().toISOString() }
+    : {
+        roomId: `room-${roomNo}`,
+        roomNo,
+        pinHash: '',
+        pinSalt: '',
+        status: 'revoked',
+        updatedAt: new Date().toISOString(),
+      };
+  security.tenantPins[String(roomNo)] = rec;
+  saveSecuritySettings(security);
+  return res.json({ success: true, tenantPin: sanitizeTenantPinForApi(rec) });
 });
 
 // Helper to normalize digits (Bengali -> English)
@@ -1047,7 +1592,7 @@ function sendManifest(res: Response) {
     id: '/',
     name: 'আলম খান',
     short_name: 'আলম খান',
-    description: 'আলম খান · কর্তৃপক্ষ: হৃদয় · ২য়–৭ম তলার ৩৫টি রুমের ভাড়া ও ডাইনিং সাব-মিটার বিদ্যুৎ হিসাব',
+    description: 'আলম খান · কর্তৃপক্ষ: হৃদয় · ২য়–৭ম তলার ৩৫টি রুমের ভাড়া ও ডাইনিং সাবমিটার বিদ্যুৎ হিসাব',
     lang: 'bn',
     dir: 'ltr',
     start_url: '/',

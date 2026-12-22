@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
-import { AppDatabase, BillRecord, ComplaintRecord, JointMeterRecord, Room, BuildingSettings, PaymentRecord } from './types';
+import { AppDatabase, BillRecord, ComplaintRecord, JointMeterRecord, Room, PaymentRecord, canManageApp, canAccessRoomDirectory } from './types';
 import { STORAGE_KEY, DEFAULT_SETTINGS, ROOM_FLOOR_MAP, getFreshEmptyDatabase, getFresh35Rooms } from './constants';
 import { Header } from './components/Header';
 import { DashboardView } from './components/DashboardView';
@@ -10,6 +10,8 @@ import { Check, AlertCircle, RefreshCw, AlertTriangle } from 'lucide-react';
 
 // Lazy-load secondary tabs and heavy modals (splits jspdf, html2canvas, qrcode, etc. out of initial load)
 const RoomManager = lazy(() => import('./components/RoomManager').then((m) => ({ default: m.RoomManager })));
+const RoomDirectoryView = lazy(() => import('./components/RoomDirectoryView').then((m) => ({ default: m.RoomDirectoryView })));
+const AdminSharePanel = lazy(() => import('./components/AdminSharePanel').then((m) => ({ default: m.AdminSharePanel })));
 const JointMeterManager = lazy(() => import('./components/JointMeterManager').then((m) => ({ default: m.JointMeterManager })));
 const BillingManager = lazy(() => import('./components/BillingManager').then((m) => ({ default: m.BillingManager })));
 const ReceiptModal = lazy(() => import('./components/ReceiptModal').then((m) => ({ default: m.ReceiptModal })));
@@ -25,17 +27,44 @@ const PayBillModal = lazy(() => import('./components/PayBillModal').then((m) => 
 const HelpComplaintModal = lazy(() => import('./components/HelpComplaintModal').then((m) => ({ default: m.HelpComplaintModal })));
 
 const TabLoadingFallback = () => (
-  <div className="bg-white rounded-xl border border-slate-200 p-10 text-center text-xs text-slate-500 flex items-center justify-center gap-2 shadow-2xs">
-    <RefreshCw className="w-4 h-4 text-emerald-600 animate-spin" />
-    <span>লোড হচ্ছে...</span>
+  <div className="relative overflow-hidden rounded-2xl border border-emerald-900/15 bg-white p-8 shadow-sm">
+    <div className="flex flex-col items-center justify-center gap-4 py-6">
+      <div className="relative h-14 w-14 flex items-center justify-center">
+        <div className="absolute inset-0 rounded-full border border-amber-500/35 border-t-amber-500 border-r-emerald-600/70 animate-spin" style={{ animationDuration: '1.6s' }} />
+        <div className="absolute inset-1.5 rounded-full border border-dashed border-emerald-500/35 animate-spin" style={{ animationDuration: '3.2s', animationDirection: 'reverse' }} />
+        <div className="h-8 w-8 rounded-xl bg-gradient-to-br from-emerald-900 to-emerald-700 text-amber-200 flex items-center justify-center shadow-sm">
+          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+        </div>
+      </div>
+      <div className="text-center space-y-1">
+        <p className="text-sm font-bold text-slate-900">তথ্য লোড হচ্ছে</p>
+        <p className="text-xs text-slate-500">আলম খান বিল্ডিং · অনুগ্রহ করে একটু অপেক্ষা করুন</p>
+      </div>
+      <div className="w-full max-w-md pt-2 space-y-2.5" aria-hidden="true">
+        <div className="h-2.5 w-3/4 mx-auto rounded-full bg-gradient-to-r from-slate-100 via-emerald-50 to-slate-100 animate-pulse" />
+        <div className="grid grid-cols-3 gap-2.5">
+          <div className="h-12 rounded-xl bg-gradient-to-br from-slate-100 to-slate-50 border border-slate-100 animate-pulse" />
+          <div className="h-12 rounded-xl bg-gradient-to-br from-emerald-50/70 to-slate-50 border border-emerald-100/60 animate-pulse" />
+          <div className="h-12 rounded-xl bg-gradient-to-br from-slate-100 to-slate-50 border border-slate-100 animate-pulse" />
+        </div>
+      </div>
+    </div>
   </div>
 );
 
 const ModalLoadingFallback = () => (
-  <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-xs">
-    <div className="bg-white px-5 py-3.5 rounded-xl shadow-xl border border-slate-200 flex items-center gap-2.5 text-xs font-semibold text-slate-700">
-      <RefreshCw className="w-4 h-4 text-emerald-600 animate-spin" />
-      <span>উইন্ডো চালু হচ্ছে...</span>
+  <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 backdrop-blur-sm p-4">
+    <div className="bg-gradient-to-b from-emerald-950 to-slate-950 text-white px-6 py-5 rounded-2xl shadow-2xl border border-amber-400/25 flex flex-col items-center gap-3 min-w-[220px]">
+      <div className="relative h-12 w-12 flex items-center justify-center">
+        <div className="absolute inset-0 rounded-full border border-amber-300/30 border-t-amber-300 border-r-emerald-400/70 animate-spin" style={{ animationDuration: '1.35s' }} />
+        <div className="h-7 w-7 rounded-lg bg-emerald-800/80 text-amber-200 flex items-center justify-center">
+          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+        </div>
+      </div>
+      <div className="text-center">
+        <p className="text-sm font-bold tracking-wide text-amber-100">উইন্ডো চালু হচ্ছে</p>
+        <p className="text-[11px] text-emerald-200/75 mt-0.5">আলম খান বিল্ডিং</p>
+      </div>
     </div>
   </div>
 );
@@ -91,28 +120,19 @@ function loadStoredPermanentDatabase(): AppDatabase | null {
 }
 
 function sanitizeDbForTenantView(db: AppDatabase, roomNo: number): AppDatabase {
-  const defaultRate = db.settings?.defaultUnitRate ?? 12;
+  const num = Number(roomNo);
   return {
     ...db,
-    rooms: (db.rooms || []).map((r) =>
-      Number(r.no) === roomNo
-        ? r
-        : {
-            id: r.id,
-            no: r.no,
-            floor: r.floor,
-            name: r.isOccupied ? r.name || `রুম ${r.no}` : '',
-            phone: '',
-            rent: 0,
-            rate: defaultRate,
-            isOccupied: Boolean(r.isOccupied),
-            notes: '',
-          }
+    rooms: (db.rooms || []).filter((r) => Number(r.no) === num),
+    shared: (db.shared || []).filter((s) =>
+      Array.isArray(s.rooms)
+        ? s.rooms.some((r) => Number(r) === num)
+        : false
     ),
-    bills: (db.bills || []).filter((b) => Number(b.roomNo) === roomNo),
-    payments: (db.payments || []).filter((p) => Number(p.roomNo) === roomNo),
-    loginApprovals: (db.loginApprovals || []).filter((a) => Number(a.roomNo) === roomNo),
-    complaints: (db.complaints || []).filter((c) => Number(c.roomNo) === roomNo),
+    bills: (db.bills || []).filter((b) => Number(b.roomNo) === num),
+    payments: (db.payments || []).filter((p) => Number(p.roomNo) === num),
+    loginApprovals: (db.loginApprovals || []).filter((a) => Number(a.roomNo) === num),
+    complaints: (db.complaints || []).filter((c) => Number(c.roomNo) === num),
   };
 }
 
@@ -133,13 +153,26 @@ export default function App() {
     isFirebaseAdmin,
     firebaseConnected,
     cloudPinConfig,
+    sharedAdmins,
+    tenantPinStatuses,
+    refreshAccessManagementData,
+    createSharedAdmin,
+    updateSharedAdminStatus,
+    resetSharedAdminPin,
+    setTenantRoomPin,
+    revokeTenantRoomPin,
+    authDiagnostic,
+    clearAuthDiagnostic,
     connectAdminGoogle,
+    connectAdminGoogleRedirect,
     setupAdminPin,
     disconnectCloudAccount,
     runLegacyMigrationToFirestore,
     loginAdmin,
     logoutAdmin,
+    loginSharedAdmin,
     loginTenant,
+    loginTenantPin,
     loginUser,
     approveTenantLogin,
     submitComplaint,
@@ -162,7 +195,10 @@ export default function App() {
     }
   );
 
-  // Load persisted database on boot ONLY for authenticated Admin or Tenant sessions (Guest sees blank screen)
+  const isMainAdmin = canManageApp(authSession, isOwner);
+  const canViewDirectory = canAccessRoomDirectory(authSession, isOwner);
+
+  // Load persisted database on boot ONLY for authenticated Main Admin or Tenant sessions (Guest & Shared Admin fetch strictly from server)
   const [database, setDatabase] = useState<AppDatabase>(() => {
     if (!authSession.isLoggedIn || (authSession.role !== 'admin' && authSession.role !== 'tenant')) {
       return getFreshEmptyDatabase();
@@ -177,6 +213,15 @@ export default function App() {
 
   // Active tab state
   const [activeTab, setActiveTab] = useState<string>('dashboard');
+
+  // Keep role-protected tabs safe after logout / role change
+  useEffect(() => {
+    if (activeTab === 'admin-share' && !isMainAdmin) {
+      setActiveTab('dashboard');
+    } else if (activeTab === 'directory' && !canViewDirectory) {
+      setActiveTab('dashboard');
+    }
+  }, [activeTab, isMainAdmin, canViewDirectory]);
   
   // Selected month filter (e.g. "2026-11")
   const [selectedMonth, setSelectedMonth] = useState<string>(() => {
@@ -195,7 +240,7 @@ export default function App() {
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
-  const [authModalTab, setAuthModalTab] = useState<'admin' | 'user' | 'approvals'>('admin');
+  const [authModalTab, setAuthModalTab] = useState<'admin' | 'shared_admin' | 'user' | 'approvals'>('admin');
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
   const [syncToast, setSyncToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
@@ -271,9 +316,14 @@ export default function App() {
   };
 
   const handlePaymentSubmit = (payment: PaymentRecord) => {
+    if (authSession.role === 'shared_admin' || (authSession.role !== 'tenant' && !isMainAdmin)) {
+      showToast('শুধু দর্শন (Read-Only) মোডে পেমেন্ট জমা দেওয়া যাবে না।', 'error');
+      return;
+    }
+
     recordPayment(payment);
 
-    if (!isOwner) {
+    if (!isMainAdmin) {
       // Tenants only write their pending payment slip to /payments (never overwrite /bills)
       setDatabase((prev) => ({
         ...prev,
@@ -503,9 +553,14 @@ export default function App() {
   // Instant Real-Time SSE Broadcast Applier
   const applyRemoteDatabaseUpdate = useCallback(
     (remoteDb: AppDatabase) => {
+      if (authSession.role === 'tenant' && authSession.roomNo) {
+        const scoped = sanitizeDbForTenantView(remoteDb, authSession.roomNo);
+        setDatabase(scoped);
+        return;
+      }
       setDatabase((prev) => {
         const merged = mergeDatabaseSafely(prev, remoteDb, true);
-        if (authSession.isLoggedIn && authSession.role === 'admin') {
+        if (isMainAdmin) {
           try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
             localStorage.setItem('alam_khan_permanent_db', JSON.stringify(merged));
@@ -515,7 +570,7 @@ export default function App() {
         return merged;
       });
     },
-    [mergeDatabaseSafely, authSession.isLoggedIn, authSession.role]
+    [mergeDatabaseSafely, isMainAdmin, authSession.role, authSession.roomNo]
   );
 
   // Instant Real-Time Firestore Snapshot Applier (Admin & Approved Tenant)
@@ -554,7 +609,7 @@ export default function App() {
             ? sanitizeDbForTenantView(nextDb, authSession.roomNo)
             : nextDb;
 
-        if (authSession.isLoggedIn && authSession.role === 'admin') {
+        if (isMainAdmin) {
           try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(finalDb));
             localStorage.setItem('alam_khan_permanent_db', JSON.stringify(finalDb));
@@ -565,7 +620,7 @@ export default function App() {
         return finalDb;
       });
     },
-    [authSession.isLoggedIn, authSession.role, authSession.roomNo]
+    [isMainAdmin, authSession.role, authSession.roomNo]
   );
 
   useEffect(() => {
@@ -601,15 +656,23 @@ export default function App() {
     }
   }, [authSession.isLoggedIn, authSession.role, authSession.roomNo, mergeDatabaseSafely]);
 
-  // Initial server fetch on mount / login (authoritative merge + push local if admin and server empty)
+  // Initial server fetch on mount / login (authoritative merge + push local if main admin and server empty)
   useEffect(() => {
     let isMounted = true;
     lastForegroundSyncRef.current = Date.now();
     fetchLatestDatabase().then((cloudDb) => {
       if (isMounted && cloudDb) {
+        if (authSession.role === 'tenant' && authSession.roomNo) {
+          setDatabase(sanitizeDbForTenantView(cloudDb, authSession.roomNo));
+          return;
+        }
+        if (authSession.role === 'shared_admin') {
+          setDatabase((prev) => mergeDatabaseSafely(prev, cloudDb, true));
+          return;
+        }
         setDatabase((prev) => {
           const merged = mergeDatabaseSafely(prev, cloudDb, true);
-          if (authSession.isLoggedIn && authSession.role === 'admin') {
+          if (isMainAdmin) {
             try {
               localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
               localStorage.setItem('alam_khan_permanent_db', JSON.stringify(merged));
@@ -619,7 +682,7 @@ export default function App() {
 
           const localHasNames = prev.rooms.some((r) => r.name && r.name.trim());
           const cloudHasNames = cloudDb.rooms?.some((r) => r.name && r.name.trim());
-          if (isOwner && localHasNames && !cloudHasNames) {
+          if (isMainAdmin && localHasNames && !cloudHasNames) {
             saveDatabaseOnline(merged);
           }
           return merged;
@@ -630,7 +693,7 @@ export default function App() {
     return () => {
       isMounted = false;
     };
-  }, [fetchLatestDatabase, mergeDatabaseSafely, saveDatabaseOnline, isOwner, authSession.isLoggedIn, authSession.role]);
+  }, [fetchLatestDatabase, mergeDatabaseSafely, saveDatabaseOnline, isMainAdmin, authSession.isLoggedIn, authSession.role, authSession.roomNo]);
 
   // Sync on app foreground / focus / network reconnect
   useEffect(() => {
@@ -666,9 +729,9 @@ export default function App() {
     };
   }, [fetchLatestDatabase, applyRemoteDatabaseUpdate]);
 
-  // Save full local backup ONLY during Admin session (never let tenant/guest view overwrite full backup)
+  // Save full local backup ONLY during Main Admin session (never let shared_admin/tenant/guest view overwrite full backup)
   useEffect(() => {
-    if (!authSession.isLoggedIn || authSession.role !== 'admin') {
+    if (!isMainAdmin) {
       return;
     }
     try {
@@ -678,15 +741,20 @@ export default function App() {
     } catch (e) {
       console.error('Failed to save to localStorage:', e);
     }
-  }, [database, authSession.isLoggedIn, authSession.role]);
+  }, [database, isMainAdmin]);
 
   // Helper to commit changes locally and push to Firebase Firestore (+ optional Express mirror)
-  // GUARANTEE: Admin updates propagate immediately & permanently across all Android phones!
+  // GUARANTEE: ONLY Main Admin updates propagate immediately & permanently!
   const commitAndSync = async (
     updater: (prev: AppDatabase) => AppDatabase,
     actionName?: string,
     granularity?: NonNullable<Parameters<typeof saveDatabaseOnline>[1]>['granularity']
   ) => {
+    if (!isMainAdmin) {
+      showToast('শুধু দর্শন (Read-Only) মোডে কোনো পরিবর্তন সংরক্ষণ করা যাবে না।', 'error');
+      return;
+    }
+
     const baseNext = updater(database);
     const nextDb: AppDatabase = {
       ...baseNext,
@@ -696,19 +764,17 @@ export default function App() {
     // 1. Synchronously update state
     setDatabase(nextDb);
 
-    // 2. Synchronously write to localStorage backup keys ONLY for authenticated Admin
-    if (authSession.isLoggedIn && authSession.role === 'admin') {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextDb));
-        localStorage.setItem('alam_khan_permanent_db', JSON.stringify(nextDb));
-        localStorage.setItem('alam_khan_permanent_rooms', JSON.stringify(nextDb.rooms));
-      } catch (e) {
-        console.error('LocalStorage write error:', e);
-      }
+    // 2. Synchronously write to localStorage backup keys ONLY for authenticated Main Admin
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextDb));
+      localStorage.setItem('alam_khan_permanent_db', JSON.stringify(nextDb));
+      localStorage.setItem('alam_khan_permanent_rooms', JSON.stringify(nextDb.rooms));
+    } catch (e) {
+      console.error('LocalStorage write error:', e);
     }
 
     // 3. Asynchronously push to Firestore (+ Express mirror if available)
-    saveDatabaseOnline(nextDb, { allowFullRoomUpdate: isOwner, granularity }).then((res) => {
+    saveDatabaseOnline(nextDb, { allowFullRoomUpdate: true, granularity }).then((res) => {
       if (res.success) {
         if (actionName) {
           showToast(`${actionName} সংরক্ষিত হয়েছে!`, 'success');
@@ -785,7 +851,7 @@ export default function App() {
         }
         return { ...prev, shared: newShared };
       },
-      'ডাইনিং সাব-মিটার রিডিং',
+      'ডাইনিং সাবমিটার রিডিং',
       { type: 'shared', record }
     );
   };
@@ -918,7 +984,7 @@ export default function App() {
 
   // Handler: Reset All Balances & Bills to 0 for a fresh start (opens inline confirmation modal)
   const handleResetAllToZero = () => {
-    if (!isOwner) {
+    if (!isMainAdmin) {
       handleOpenAdminLogin();
       showToast('শুধুমাত্র কর্তৃপক্ষ হৃদয় ডাটাবেজ রিসেট করতে পারবেন।', 'error');
       return;
@@ -976,7 +1042,7 @@ export default function App() {
             ? database.settings.landlordTitle
             : 'কর্তৃপক্ষ'
         }
-        isOwner={isOwner}
+        isOwner={isMainAdmin}
         isSyncing={isSyncing}
       />
 
@@ -1038,7 +1104,7 @@ export default function App() {
             onQuickEditRoom={(room) => setQuickEditRoom(room)}
             onOpenInstall={() => setShowInstallModal(true)}
             onResetAllToZero={handleResetAllToZero}
-            isOwner={isOwner}
+            isOwner={isMainAdmin}
             onOpenShare={() => setShowShareModal(true)}
             onOpenAdminLogin={handleOpenAdminLogin}
             onOpenUserLogin={handleOpenUserLogin}
@@ -1056,7 +1122,9 @@ export default function App() {
             onApproveTenant={handleApproveTenant}
             onOpenApprovalsPanel={handleOpenApprovalsPanel}
             onOpenHelp={() => setShowHelpModal(true)}
-            onOpenSettings={() => setShowSettingsBackup(true)}
+            onOpenSettings={() => {
+              if (isMainAdmin) setShowSettingsBackup(true);
+            }}
             pendingComplaintsCount={pendingComplaintsCount}
           />
         )}
@@ -1070,9 +1138,39 @@ export default function App() {
               onSaveRoom={handleSaveRoom}
               onDeleteRoomTenant={handleDeleteRoomTenant}
               onOpenNewBill={handleOpenNewBill}
-              isOwner={isOwner}
+              isOwner={isMainAdmin}
               onOpenAdminPin={handleOpenAdminLogin}
               authSession={authSession}
+            />
+          </Suspense>
+        )}
+
+        {activeTab === 'directory' && (
+          <Suspense fallback={<TabLoadingFallback />}>
+            <RoomDirectoryView
+              rooms={database.rooms}
+              settings={database.settings}
+              authSession={authSession}
+              isOwner={isMainAdmin}
+              tenantPinStatuses={tenantPinStatuses}
+              onSaveRoom={handleSaveRoom}
+              onSetTenantPin={setTenantRoomPin}
+              onRevokeTenantPin={revokeTenantRoomPin}
+              onToast={showToast}
+            />
+          </Suspense>
+        )}
+
+        {activeTab === 'admin-share' && (
+          <Suspense fallback={<TabLoadingFallback />}>
+            <AdminSharePanel
+              sharedAdmins={sharedAdmins}
+              isMainAdmin={isMainAdmin}
+              onRefresh={refreshAccessManagementData}
+              onCreateSharedAdmin={createSharedAdmin}
+              onUpdateStatus={updateSharedAdminStatus}
+              onResetPin={resetSharedAdminPin}
+              onToast={showToast}
             />
           </Suspense>
         )}
@@ -1085,7 +1183,7 @@ export default function App() {
               selectedMonth={selectedMonth}
               onSaveShared={handleSaveShared}
               onDeleteShared={handleDeleteShared}
-              isOwner={isOwner}
+              isOwner={isMainAdmin}
               onOpenAdminPin={handleOpenAdminLogin}
             />
           </Suspense>
@@ -1105,7 +1203,7 @@ export default function App() {
               onDeleteBill={handleDeleteBill}
               onViewReceipt={(b) => setActiveReceiptBill(b)}
               onOpenMonthlyUtilitySheet={() => setShowMonthlyUtilitySheet(true)}
-              isOwner={isOwner}
+              isOwner={isMainAdmin}
               onOpenAdminPin={handleOpenAdminLogin}
               authSession={authSession}
             />
@@ -1115,7 +1213,7 @@ export default function App() {
 
       {/* Modals */}
       <Suspense fallback={<ModalLoadingFallback />}>
-        {showBulkRoomModal && (
+        {showBulkRoomModal && isMainAdmin && (
           <BulkRoomUpdateModal
             rooms={database.rooms}
             settings={database.settings}
@@ -1128,7 +1226,7 @@ export default function App() {
           />
         )}
 
-        {quickEditRoom && (
+        {quickEditRoom && isMainAdmin && (
           <QuickRoomEditModal
             room={quickEditRoom}
             settings={database.settings}
@@ -1145,17 +1243,17 @@ export default function App() {
             settings={database.settings}
             onClose={() => setActiveReceiptBill(null)}
             onUpdatePayment={handleUpdatePayment}
-            isOwner={isOwner}
+            isOwner={isMainAdmin}
           />
         )}
 
-        {showBatchPrint && isOwner && (
+        {showBatchPrint && isMainAdmin && (
           <BatchPrintModal
             bills={database.bills}
             shared={database.shared}
             settings={database.settings}
             selectedMonth={selectedMonth}
-            isOwner={isOwner}
+            isOwner={isMainAdmin}
             onClose={() => setShowBatchPrint(false)}
           />
         )}
@@ -1166,13 +1264,13 @@ export default function App() {
             bills={database.bills}
             settings={database.settings}
             selectedMonth={selectedMonth}
-            isOwner={isOwner}
+            isOwner={isMainAdmin}
             onOpenAdminPin={handleOpenAdminLogin}
             onClose={() => setShowMonthlyUtilitySheet(false)}
           />
         )}
 
-        {showSettingsBackup && (
+        {showSettingsBackup && isMainAdmin && (
           <BackupModal
             database={database}
             onRestoreDatabase={(newDb) => {
@@ -1186,7 +1284,7 @@ export default function App() {
             }}
             onClose={() => setShowSettingsBackup(false)}
             onResetAllToZero={handleResetAllToZero}
-            isOwner={isOwner}
+            isOwner={isMainAdmin}
             onSyncNow={syncPendingNow}
             onOpenAdminPin={handleOpenAdminLogin}
             firebaseConnected={firebaseConnected}
@@ -1278,7 +1376,10 @@ export default function App() {
             isFirebaseAdmin={isFirebaseAdmin}
             firebaseConnected={firebaseConnected}
             hasCloudPinConfigured={cloudPinConfig === undefined ? null : Boolean(cloudPinConfig)}
+            authDiagnostic={authDiagnostic}
+            onClearAuthDiagnostic={clearAuthDiagnostic}
             onConnectAdminGoogle={connectAdminGoogle}
+            onConnectAdminGoogleRedirect={connectAdminGoogleRedirect}
             onSetupAdminPin={setupAdminPin}
             onDisconnectCloud={disconnectCloudAccount}
             loginAdmin={loginAdmin}
@@ -1286,7 +1387,13 @@ export default function App() {
               logoutAdmin();
               setDatabase(getFreshEmptyDatabase());
             }}
+            loginSharedAdmin={loginSharedAdmin}
             loginTenant={loginTenant}
+            loginTenantPin={loginTenantPin}
+            onOpenAdminSharePanel={() => {
+              setShowAuthModal(false);
+              setActiveTab('admin-share');
+            }}
             loginUser={loginUser}
             logoutUser={() => {
               logoutUser();
@@ -1308,7 +1415,7 @@ export default function App() {
             isOpen={showHelpModal}
             onClose={() => setShowHelpModal(false)}
             authSession={authSession}
-            isOwner={isOwner}
+            isOwner={isMainAdmin}
             rooms={database.rooms}
             complaints={database.complaints || []}
             settings={database.settings}
@@ -1365,13 +1472,17 @@ export default function App() {
             >
               লাইভ শেয়ার
             </button>
-            <span>·</span>
-            <button
-              onClick={() => setShowSettingsBackup(true)}
-              className="text-blue-700 hover:underline font-medium"
-            >
-              ব্যাকআপ ডাউনলোড
-            </button>
+            {isMainAdmin && (
+              <>
+                <span>·</span>
+                <button
+                  onClick={() => setShowSettingsBackup(true)}
+                  className="text-blue-700 hover:underline font-medium"
+                >
+                  ব্যাকআপ ডাউনলোড
+                </button>
+              </>
+            )}
           </div>
         </div>
       </footer>

@@ -364,7 +364,7 @@ export const MonthlyUtilitySheetModal: React.FC<MonthlyUtilitySheetModalProps> =
             {/* Zero Rent Notice Strip */}
             <div className="my-2 px-2.5 py-1 bg-emerald-50 border border-emerald-200 rounded flex items-center justify-between text-[10px] text-emerald-950 font-semibold">
               <span>
-                * সকল রুমের নিজস্ব বিদ্যুৎ, ডাইনিং সাব-মিটার ও অন্যান্য চার্জের সম্মিলিত তালিকা (বাড়ি ভাড়া ব্যতীত)
+                * সকল রুমের নিজস্ব বিদ্যুৎ, ডাইনিং সাবমিটার ও অন্যান্য চার্জের সম্মিলিত তালিকা (বাড়ি ভাড়া ব্যতীত)
               </span>
               <span className="font-mono font-bold text-slate-900">
                 সর্বমোট ৩৫ রুম: {formatCurrency(summary.grandTotal, useBn)}

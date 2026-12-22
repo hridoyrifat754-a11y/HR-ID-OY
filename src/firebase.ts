@@ -123,30 +123,129 @@ export function handleFirestoreError(
   throw new Error(`Firestore ${operationType} failed at ${path || 'unknown path'}: ${errInfo.error}`);
 }
 
+export interface SafeAuthEnvInfo {
+  origin: string;
+  hostname: string;
+  authDomain: string;
+  projectId: string;
+  hasAppCheckSiteKey: boolean;
+  online: boolean;
+  isStandalonePwa: boolean;
+  isInAppBrowser: boolean;
+  storageAvailable: boolean;
+}
+
+export interface AuthDiagnosticInfo extends SafeAuthEnvInfo {
+  code: string;
+  message: string;
+  method?: 'popup' | 'redirect' | 'tenant-popup' | 'tenant-redirect';
+  timestamp: string;
+}
+
+export function detectInAppBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /FBAN|FBAV|FB_IAB|Instagram|Messenger|WhatsApp|Line\/|Twitter|Snapchat|; wv\)/i.test(ua);
+}
+
+function checkStorageAvailable(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const key = '__ak_storage_probe__';
+    window.localStorage.setItem(key, '1');
+    window.localStorage.removeItem(key);
+    window.sessionStorage.setItem(key, '1');
+    window.sessionStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getSafeAuthDiagnostics(): SafeAuthEnvInfo {
+  const isWin = typeof window !== 'undefined';
+  const isStandalonePwa = isWin
+    ? Boolean(
+        window.matchMedia?.('(display-mode: standalone)').matches ||
+          (window.navigator as { standalone?: boolean }).standalone
+      )
+    : false;
+
+  return {
+    origin: isWin ? window.location.origin : '',
+    hostname: isWin ? window.location.hostname : '',
+    authDomain: firebaseConfig.authDomain || '',
+    projectId: firebaseConfig.projectId || '',
+    hasAppCheckSiteKey,
+    online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    isStandalonePwa,
+    isInAppBrowser: detectInAppBrowser(),
+    storageAvailable: checkStorageAvailable(),
+  };
+}
+
 export function mapFirebaseAuthErrorBn(err: unknown): {
   code: string;
   message: string;
   isUnauthorizedDomain?: boolean;
   isOfflineOrNetwork?: boolean;
+  isAppCheckOrInternal?: boolean;
+  shouldTryRedirect?: boolean;
 } {
   const rawCode =
     typeof err === 'object' && err !== null && 'code' in err
       ? String((err as { code?: string }).code || '')
       : '';
   const rawMsg = err instanceof Error ? err.message : String(err || '');
+  const lowerMsg = rawMsg.toLowerCase();
   const host = typeof window !== 'undefined' ? window.location.hostname : '';
+  const inApp = detectInAppBrowser();
 
+  if (
+    rawCode === 'auth/app-check-token-is-invalid' ||
+    rawCode === 'auth/firebase-app-check-token-is-invalid' ||
+    lowerMsg.includes('app check token is invalid') ||
+    lowerMsg.includes('app-check-token-is-invalid')
+  ) {
+    return {
+      code: rawCode || 'auth/firebase-app-check-token-is-invalid',
+      isAppCheckOrInternal: true,
+      message:
+        'Firebase App Check যাচাই ব্যর্থ হয়েছে (401 App Check token invalid)। Firebase Console > App Check > APIs > Authentication (Identity Toolkit)-এ App Check enforcement বন্ধ (Unenforce) করুন অথবা সঠিক reCAPTCHA v3 Site Key যুক্ত করে পুনরায় Build/Deploy করুন।',
+    };
+  }
+  if (rawCode === 'auth/internal-error' || lowerMsg.includes('auth/internal-error')) {
+    const appCheckHint = hasAppCheckSiteKey
+      ? 'Firebase App Check কনফিগ, reCAPTCHA ডোমেইন ও কুকি সেটিংস যাচাই করুন।'
+      : 'অ্যাপে App Check Site Key সেট করা নেই (VITE_FIREBASE_RECAPTCHA_SITE_KEY খালি)। Firebase Console-এ Authentication-এর জন্য App Check Enforcement চালু থাকলে তা বন্ধ (Unenforce) করুন, অথবা নিচের Redirect পদ্ধতিতে চেষ্টা করুন।';
+    const browserHint = inApp
+      ? ' আপনি ইন-অ্যাপ ব্রাউজার (Facebook/WhatsApp/Messenger) ব্যবহার করছেন — Chrome ব্রাউজারে খুলুন।'
+      : '';
+    return {
+      code: 'auth/internal-error',
+      isAppCheckOrInternal: true,
+      shouldTryRedirect: true,
+      message: `Google লগইন পপ-আপ অভ্যন্তরীণ ত্রুটি (auth/internal-error): ${appCheckHint}${browserHint}`,
+    };
+  }
   if (rawCode === 'auth/unauthorized-domain' || rawMsg.includes('unauthorized-domain')) {
     return {
       code: 'auth/unauthorized-domain',
       isUnauthorizedDomain: true,
-      message: `ডোমেইন অনুমোদিত নয় (auth/unauthorized-domain): "${host}" ডোমেইনটি Firebase Authentication > Authorized Domains-এ যুক্ত নেই। অনুগ্রহ করে Firebase Console বা Firebase Setup-এ এই ডোমেইন অনুমোদন করুন, অথবা অনুমোদিত ওয়েবসাইট (${firebaseConfig.projectId}.web.app) থেকে লগইন করুন।`,
+      message: `ডোমেইন অনুমোদিত নয় (auth/unauthorized-domain): "${host}" ডোমেইনটি Firebase Authentication > Authorized Domains-এ যুক্ত নেই। অনুগ্রহ করে Firebase Console-এ এই ডোমেইন অনুমোদন করুন, অথবা অনুমোদিত ওয়েবসাইট (${firebaseConfig.projectId}.web.app) থেকে লগইন করুন।`,
+    };
+  }
+  if (rawCode === 'auth/unauthorized-continue-uri') {
+    return {
+      code: rawCode,
+      isUnauthorizedDomain: true,
+      message: `রিডাইরেক্ট ডোমেইন অনুমোদিত নয় (auth/unauthorized-continue-uri): "${host}" ডোমেইনটি Firebase Authorized Domains-এ যোগ করুন।`,
     };
   }
   if (rawCode === 'auth/popup-closed-by-user') {
     return {
       code: rawCode,
-      message: 'Google যাচাই পপ-আপটি বন্ধ করা হয়েছে। আবার চেষ্টা করুন।',
+      message: 'Google যাচাই পপ-আপটি বন্ধ করা হয়েছে। আবার চেষ্টা করুন অথবা নিচের Redirect পদ্ধতি ব্যবহার করুন।',
     };
   }
   if (rawCode === 'auth/cancelled-popup-request') {
@@ -158,7 +257,26 @@ export function mapFirebaseAuthErrorBn(err: unknown): {
   if (rawCode === 'auth/popup-blocked') {
     return {
       code: rawCode,
-      message: 'ব্রাউজার পপ-আপ ব্লক করেছে (auth/popup-blocked)। ব্রাউজার সেটিংস থেকে Pop-ups অনুমতি দিয়ে আবার চেষ্টা করুন।',
+      shouldTryRedirect: true,
+      message: 'ব্রাউজার পপ-আপ ব্লক করেছে (auth/popup-blocked)। Redirect পদ্ধতিতে চেষ্টা করা হচ্ছে বা Chrome-এ Pop-ups অনুমতি দিন।',
+    };
+  }
+  if (rawCode === 'auth/web-storage-unsupported') {
+    return {
+      code: rawCode,
+      message: 'এই ব্রাউজারে Cookies/Web Storage বন্ধ রয়েছে (auth/web-storage-unsupported)। Chrome সেটিংসে Cookies চালু করুন অথবা Incognito বন্ধ করে চেষ্টা করুন।',
+    };
+  }
+  if (rawCode === 'auth/missing-or-invalid-nonce') {
+    return {
+      code: rawCode,
+      message: 'নিরাপত্তা টোকেন (nonce) যাচাই ব্যর্থ হয়েছে। অনুগ্রহ করে পেজটি রিফ্রেশ করে আবার চেষ্টা করুন।',
+    };
+  }
+  if (rawCode === 'auth/invalid-credential') {
+    return {
+      code: rawCode,
+      message: 'Google পরিচয়পত্র যাচাই ব্যর্থ হয়েছে (auth/invalid-credential)। আবার Google অ্যাকাউন্ট নির্বাচন করুন।',
     };
   }
   if (rawCode === 'auth/operation-not-allowed') {
@@ -170,7 +288,8 @@ export function mapFirebaseAuthErrorBn(err: unknown): {
   if (rawCode === 'auth/operation-not-supported-in-this-environment') {
     return {
       code: rawCode,
-      message: 'এই ব্রাউজার মোডে Google পপ-আপ সমর্থিত নয়। অনুগ্রহ করে Chrome ব্রাউজারে অ্যাপটি খুলুন।',
+      shouldTryRedirect: true,
+      message: 'এই ব্রাউজার মোডে Google পপ-আপ সমর্থিত নয়। Redirect পদ্ধতিতে চেষ্টা করুন অথবা Chrome ব্রাউজারে খুলুন।',
     };
   }
   if (rawCode === 'auth/network-request-failed') {
@@ -186,7 +305,7 @@ export function mapFirebaseAuthErrorBn(err: unknown): {
       message: `Firebase কনফিগারেশন ত্রুটি (${rawCode})। অনুগ্রহ করে Firebase কনফিগ যাচাই করুন।`,
     };
   }
-  if (rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('insufficient')) {
+  if (lowerMsg.includes('permission') || lowerMsg.includes('insufficient')) {
     return {
       code: 'permission-denied',
       message: 'Firestore Security Rules অনুমতি পায়নি (permission-denied)। অনুগ্রহ করে আপনার অ্যাকাউন্ট ও Rules যাচাই করুন।',
@@ -201,7 +320,7 @@ export function mapFirebaseAuthErrorBn(err: unknown): {
   return {
     code: rawCode || 'unknown',
     message: rawCode
-      ? `Google লগইন ত্রুটি (${rawCode}): অনুগ্রহ করে অনুমোদিত ডোমেইন ও ইন্টারনেট সংযোগ পরীক্ষা করুন।`
+      ? `Google লগইন ত্রুটি (${rawCode}): অনুগ্রহ করে অনুমোদিত ডোমেইন, App Check ও ইন্টারনেট সংযোগ পরীক্ষা করুন।`
       : 'Google ক্লাউড সংযোগ সম্পন্ন হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
   };
 }

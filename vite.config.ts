@@ -48,7 +48,9 @@ export default defineConfig(() => {
               urlPattern: ({ url }) =>
                 url.hostname === 'accounts.google.com' ||
                 url.hostname === 'apis.google.com' ||
-                url.hostname.endsWith('.firebaseio.com'),
+                url.hostname.endsWith('.firebaseio.com') ||
+                url.hostname.endsWith('.firebaseapp.com') ||
+                (url.hostname.endsWith('.web.app') && url.pathname.startsWith('/__/')),
               handler: 'NetworkOnly',
             },
             {

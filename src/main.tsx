@@ -7,6 +7,7 @@ import './index.css';
 declare global {
   interface Window {
     __ALAM_KHAN_MOUNTED__?: boolean;
+    __akFinishBootSplash?: () => void;
     __akClearSwAndReload?: () => void;
     __applyAlamKhanUpdate?: () => void;
   }
@@ -64,8 +65,11 @@ createRoot(rootEl).render(
   </AppErrorBoundary>
 );
 
-// Signal to inline boot watchdog that React mounted cleanly
+// Signal to inline boot watchdog that React mounted cleanly and dismiss splash smoothly
 window.__ALAM_KHAN_MOUNTED__ = true;
+if (typeof window.__akFinishBootSplash === 'function') {
+  window.__akFinishBootSplash();
+}
 try {
   sessionStorage.removeItem('ak_boot_heal');
   sessionStorage.removeItem('ak_chunk_reload');

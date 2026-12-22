@@ -21,6 +21,8 @@ import {
   Sparkles,
   Headphones,
   Cloud,
+  Eye,
+  KeyRound,
 } from 'lucide-react';
 import { AuthSession, Room, TenantLoginApproval } from '../types';
 import {
@@ -32,6 +34,7 @@ import {
   APP_LOGO,
 } from '../constants';
 import { AdminLoginResult, TenantLoginResult } from '../hooks/useCloudSync';
+import { AuthDiagnosticInfo } from '../firebase';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -44,10 +47,18 @@ interface AuthModalProps {
   isFirebaseAdmin?: boolean;
   firebaseConnected?: boolean;
   hasCloudPinConfigured?: boolean | null;
+  authDiagnostic?: AuthDiagnosticInfo | null;
+  onClearAuthDiagnostic?: () => void;
   onConnectAdminGoogle?: () => Promise<{
     success: boolean;
     error?: string;
     needsPinSetup?: boolean;
+    redirecting?: boolean;
+  }>;
+  onConnectAdminGoogleRedirect?: () => Promise<{
+    success: boolean;
+    error?: string;
+    redirecting?: boolean;
   }>;
   onSetupAdminPin?: (newPin: string) => Promise<AdminLoginResult>;
   onDisconnectCloud?: () => Promise<void>;
@@ -60,6 +71,13 @@ interface AuthModalProps {
     localRooms?: Room[],
     localApprovals?: TenantLoginApproval[]
   ) => Promise<TenantLoginResult>;
+  loginSharedAdmin?: (pin: string, labelOrId?: string) => Promise<{
+    success: boolean;
+    error?: string;
+    viewer?: { id: string; label: string };
+  }>;
+  loginTenantPin?: (roomNo: number, pin: string) => Promise<TenantLoginResult>;
+  onOpenAdminSharePanel?: () => void;
   loginUser: (name: string) => Promise<{ success: boolean; error?: string; offline?: boolean }>;
   logoutUser: () => void;
   changeAdminPin: (oldPin: string, newPin: string) => Promise<{ success: boolean; error?: string }>;
@@ -71,7 +89,7 @@ interface AuthModalProps {
     approvalId?: string
   ) => Promise<void>;
   onUpdateApprovalsLocal?: (approvals: TenantLoginApproval[]) => void;
-  initialTab?: 'admin' | 'user' | 'approvals';
+  initialTab?: 'admin' | 'shared_admin' | 'user' | 'approvals';
   onSuccessToast?: (msg: string) => void;
   onOpenHelp?: () => void;
 }
@@ -87,12 +105,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   isFirebaseAdmin = false,
   firebaseConnected = false,
   hasCloudPinConfigured,
+  authDiagnostic,
+  onClearAuthDiagnostic,
   onConnectAdminGoogle,
+  onConnectAdminGoogleRedirect,
   onSetupAdminPin,
   onDisconnectCloud,
   loginAdmin,
   logoutAdmin,
   loginTenant,
+  loginSharedAdmin,
+  loginTenantPin,
+  onOpenAdminSharePanel,
   loginUser,
   logoutUser,
   changeAdminPin,
@@ -102,7 +126,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onSuccessToast,
   onOpenHelp,
 }) => {
-  const [activeTab, setActiveTab] = useState<'admin' | 'user' | 'approvals' | 'pin-change'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'admin' | 'shared_admin' | 'user' | 'approvals' | 'pin-change'>(initialTab);
 
   // Admin form
   const [adminPin, setAdminPin] = useState('');
@@ -111,9 +135,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [setupPin, setSetupPin] = useState('');
   const [setupPinConfirm, setSetupPinConfirm] = useState('');
 
+  // Shared Admin (Read-Only Viewer) form
+  const [viewerPin, setViewerPin] = useState('');
+  const [viewerLabel, setViewerLabel] = useState('');
+
   // Tenant/User form
-  const [userLoginType, setUserLoginType] = useState<'tenant' | 'general'>('tenant');
+  const [userLoginType, setUserLoginType] = useState<'tenant_pin' | 'tenant' | 'general'>('tenant_pin');
   const [roomNoInput, setRoomNoInput] = useState<number>(1);
+  const [tenantPinInput, setTenantPinInput] = useState('');
   const [tenantNameInput, setTenantNameInput] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
   const [generalName, setGeneralName] = useState('');
@@ -180,10 +209,38 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   // Preview welcome name on the login form for everyone
   const previewWelcomeName =
     activeTab === 'admin'
-      ? 'হৃদয় (এডমিন)'
-      : userLoginType === 'tenant'
+      ? 'হৃদয় (মূল এডমিন)'
+      : activeTab === 'shared_admin'
+      ? viewerLabel.trim() || 'শেয়ার অ্যাডমিন (ভিউয়ার)'
+      : userLoginType === 'tenant_pin' || userLoginType === 'tenant'
       ? tenantNameInput.trim() || selectedRoomObj?.name?.trim() || `রুম ${formatNum(roomNoInput, true)} ভাড়াটিয়া`
       : generalName.trim() || 'সম্মানিত ইউজার';
+
+  // Handler: Read-Only Shared Admin Viewer PIN Login
+  const handleSharedAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginSharedAdmin) return;
+    setErrorMsg('');
+    setPendingState(null);
+    if (!viewerPin.trim()) {
+      setErrorMsg('অনুগ্রহ করে ভিউয়ার পিন কোড দিন।');
+      return;
+    }
+    setLoading(true);
+    const res = await loginSharedAdmin(viewerPin, viewerLabel.trim() || undefined);
+    setLoading(false);
+    if (res.success) {
+      const displayName = res.viewer?.label || viewerLabel.trim() || 'শেয়ার অ্যাডমিন';
+      onSuccessToast?.(`শেয়ার অ্যাডমিন (${displayName}) — শুধু দর্শন মোড চালু হয়েছে।`);
+      setViewerPin('');
+      setWelcomeSuccess({
+        name: displayName,
+        subtitle: 'শেয়ার অ্যাডমিন (শুধু দর্শন / Read-Only মোড)',
+      });
+    } else {
+      setErrorMsg(res.error || 'ভিউয়ার লগইন ব্যর্থ হয়েছে।');
+    }
+  };
 
   // Handler: One-time Google Cloud Admin Connect per device
   const handleConnectAdminGoogle = async () => {
@@ -201,8 +258,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       } else {
         onSuccessToast?.('Google ক্লাউড সংযুক্ত হয়েছে! এবার আপনার পিন দিয়ে লগইন করুন।');
       }
+    } else if (res.redirecting) {
+      setErrorMsg(res.error || 'Google Redirect লগইন চালু হচ্ছে...');
     } else {
       setErrorMsg(res.error || 'Google ক্লাউড সংযোগ ব্যর্থ হয়েছে।');
+    }
+  };
+
+  // Handler: Redirect-based Google Login (recommended fallback for Android Chrome / mobile / popup blockers)
+  const handleConnectAdminGoogleRedirect = async () => {
+    if (!onConnectAdminGoogleRedirect) return;
+    setErrorMsg('');
+    setLoading(true);
+    const res = await onConnectAdminGoogleRedirect();
+    if (!res.redirecting) {
+      setLoading(false);
+      if (!res.success) {
+        setErrorMsg(res.error || 'Redirect লগইন চালু করা যায়নি।');
+      }
     }
   };
 
@@ -232,7 +305,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setWelcomeSuccess({
         name: 'হৃদয় (এডমিন)',
         subtitle: res.offline
-          ? 'নিরাপদ এনক্রিপ্টেড পিন সেট হয়েছে (ক্লাউড সিঙ্ক অপেক্ষমাণ)'
+          ? res.error || 'নিরাপদ এনক্রিপ্টেড পিন সেট হয়েছে (ক্লাউড সিঙ্ক অপেক্ষমাণ)'
           : 'Firestore Online Cloud Sync সক্রিয় হয়েছে',
         offline: res.offline,
       });
@@ -282,6 +355,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setErrorMsg('');
     setPendingState(null);
     setLoading(true);
+
+    if (userLoginType === 'tenant_pin') {
+      if (!loginTenantPin) {
+        setErrorMsg('ভাড়াটিয়া রুম পিন লগইন বর্তমানে উপলব্ধ নয়।');
+        setLoading(false);
+        return;
+      }
+      if (!tenantPinInput.trim()) {
+        setErrorMsg('অনুগ্রহ করে আপনার রুমের গোপন পিন লিখুন।');
+        setLoading(false);
+        return;
+      }
+      const res = await loginTenantPin(Number(roomNoInput), tenantPinInput);
+      setLoading(false);
+      if (res.success) {
+        const displayName =
+          res.user?.name || `রুম ${formatNum(roomNoInput, true)} ভাড়াটিয়া`;
+        setTenantPinInput('');
+        onSuccessToast?.(`ওয়েলকাম ${displayName}! রুম পিন লগইন সফল।`);
+        setWelcomeSuccess({
+          name: displayName,
+          subtitle: `রুম নম্বর ${formatNum(roomNoInput, true)} (${FLOOR_NAMES_BN[ROOM_FLOOR_MAP[roomNoInput] || 2]}) — শুধু নিজের রুম`,
+        });
+      } else {
+        setErrorMsg(res.error || 'রুম পিন লগইন ব্যর্থ হয়েছে।');
+      }
+      return;
+    }
 
     if (userLoginType === 'tenant') {
       if (!roomNoInput) {
@@ -457,7 +558,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <div>
               <h3 className="font-bold text-sm sm:text-base leading-tight">
                 {activeTab === 'admin'
-                  ? 'এডমিন লগইন (কর্তৃপক্ষ)'
+                  ? 'মূল এডমিন লগইন (কর্তৃপক্ষ)'
+                  : activeTab === 'shared_admin'
+                  ? 'শেয়ার অ্যাডমিন (Read-Only)'
                   : activeTab === 'user'
                   ? 'ভাড়াটিয়া ও ইউজার লগইন'
                   : activeTab === 'approvals'
@@ -538,7 +641,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             }`}
           >
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>এডমিন</span>
+            <span>মূল এডমিন</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTab('shared_admin');
+              setErrorMsg('');
+              setPendingState(null);
+              setWelcomeSuccess(null);
+            }}
+            className={`flex-1 py-2.5 px-2 text-center border-b-2 transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
+              activeTab === 'shared_admin'
+                ? 'border-sky-600 text-sky-700 bg-white font-bold'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Eye className="w-3.5 h-3.5" />
+            <span>শেয়ার এডমিন</span>
           </button>
 
           <button
@@ -555,7 +675,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             }`}
           >
             <User className="w-3.5 h-3.5" />
-            <span>ভাড়াটিয়া / ইউজার</span>
+            <span>ভাড়াটিয়া</span>
           </button>
 
           {authSession.role === 'admin' && authSession.isLoggedIn && (
@@ -633,6 +753,50 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
                   <span className="leading-relaxed">{errorMsg}</span>
+                </div>
+              )}
+
+              {authDiagnostic && (
+                <div className="p-3 bg-slate-50 border border-slate-300 rounded-xl text-[11px] text-slate-800 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900">
+                      লগইন ডায়াগনস্টিক (নিরাপদ তথ্য)
+                    </span>
+                    {onClearAuthDiagnostic && (
+                      <button
+                        type="button"
+                        onClick={onClearAuthDiagnostic}
+                        className="text-[10.5px] font-semibold text-slate-500 hover:text-slate-800"
+                      >
+                        বন্ধ করুন
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 font-mono text-[10px] bg-white border border-slate-200 rounded-lg p-2">
+                    <div>কোড: <span className="font-bold text-rose-700">{authDiagnostic.code}</span></div>
+                    <div>পদ্ধতি: <span className="font-semibold">{authDiagnostic.method || 'popup'}</span></div>
+                    <div className="truncate">Origin: <span className="font-semibold">{authDiagnostic.origin || '-'}</span></div>
+                    <div className="truncate">Auth Domain: <span className="font-semibold">{authDiagnostic.authDomain || '-'}</span></div>
+                    <div>App Check Key: <span className={authDiagnostic.hasAppCheckSiteKey ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'}>{authDiagnostic.hasAppCheckSiteKey ? 'সেট করা আছে' : 'সেট করা নেই'}</span></div>
+                    <div>নেটওয়ার্ক: <span className={authDiagnostic.online ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>{authDiagnostic.online ? 'অনলাইন' : 'অফলাইন'}</span></div>
+                    <div>স্টোরেজ: <span className="font-semibold">{authDiagnostic.storageAvailable ? 'সচল' : 'ব্লকড'}</span></div>
+                    <div>ব্রাউজার: <span className="font-semibold">{authDiagnostic.isInAppBrowser ? 'ইন-অ্যাপ WebView' : authDiagnostic.isStandalonePwa ? 'PWA' : 'সাধারণ'}</span></div>
+                  </div>
+                  {authDiagnostic.isInAppBrowser && (
+                    <div className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1.5 text-[10.5px]">
+                      আপনি Facebook/WhatsApp/Messenger-এর ভেতরের ব্রাউজারে আছেন। Google লগইনের জন্য অনুগ্রহ করে অ্যাপটি Chrome ব্রাউজারে খুলুন।
+                    </div>
+                  )}
+                  {!isFirebaseAdmin && onConnectAdminGoogleRedirect && activeTab === 'admin' && (
+                    <button
+                      type="button"
+                      disabled={loading || !isOnline}
+                      onClick={handleConnectAdminGoogleRedirect}
+                      className="w-full py-2 bg-slate-800 hover:bg-slate-900 disabled:bg-slate-300 text-white rounded-lg text-[11px] font-bold transition-colors"
+                    >
+                      বিকল্প: Redirect দিয়ে Google লগইন
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -714,14 +878,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       )
                     ) : (
                       onConnectAdminGoogle && (
-                        <button
-                          type="button"
-                          disabled={loading || !isOnline}
-                          onClick={handleConnectAdminGoogle}
-                          className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white rounded-lg text-[11px] font-bold shrink-0 shadow-2xs"
-                        >
-                          Google দিয়ে Firebase ক্লাউড সংযোগ করুন (প্রথমবার)
-                        </button>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={loading || !isOnline}
+                            onClick={handleConnectAdminGoogle}
+                            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white rounded-lg text-[11px] font-bold shrink-0 shadow-2xs"
+                          >
+                            Google দিয়ে Firebase ক্লাউড সংযোগ করুন (প্রথমবার)
+                          </button>
+                          {onConnectAdminGoogleRedirect && (
+                            <button
+                              type="button"
+                              disabled={loading || !isOnline}
+                              onClick={handleConnectAdminGoogleRedirect}
+                              className="px-2.5 py-1.5 bg-white hover:bg-slate-100 disabled:bg-slate-200 text-slate-700 border border-slate-300 rounded-lg text-[10.5px] font-bold shrink-0"
+                            >
+                              বিকল্প: Redirect দিয়ে Google লগইন
+                            </button>
+                          )}
+                        </div>
                       )
                     )}
                   </div>
@@ -852,15 +1028,99 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                           <span>প্রথমবার / নতুন এডমিন গোপন পিন সেট করুন</span>
                         </button>
                       )}
+
+                      {authSession.isLoggedIn && authSession.role === 'admin' && onOpenAdminSharePanel && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenAdminSharePanel();
+                          }}
+                          className="w-full py-2.5 bg-sky-50 hover:bg-sky-100 text-sky-900 border border-sky-300 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5"
+                        >
+                          <ShieldCheck className="w-4 h-4 text-sky-700" />
+                          <span>অ্যাডমিন শেয়ার ও অনুমতি প্যানেল খুলুন</span>
+                        </button>
+                      )}
                     </form>
                   )}
                 </div>
               )}
 
+              {/* TAB 1B: SHARED ADMIN / READ-ONLY VIEWER PIN LOGIN (NO GMAIL) */}
+              {activeTab === 'shared_admin' && (
+                <form onSubmit={handleSharedAdminLogin} className="space-y-3.5 pt-1">
+                  <div className="p-3.5 bg-sky-50 border border-sky-200 rounded-xl text-xs text-sky-950 space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold">
+                      <Eye className="w-4 h-4 text-sky-700" />
+                      <span>শেয়ার অ্যাডমিন — শুধু দর্শন (Read-Only) লগইন</span>
+                    </div>
+                    <p className="text-[11px] text-sky-800 leading-relaxed">
+                      কোনো Gmail বা Google লগইন লাগবে না। মূল এডমিন (হৃদয়) কর্তৃক অনুমোদিত ভিউয়ার পিন দিয়ে ৩৫টি রুম, বিল, পেমেন্ট, রুম ডিরেক্টরি ও রসিদ দেখতে পারবেন। কোনো তথ্য পরিবর্তন বা মুছতে পারবেন না।
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      নাম / পরিচয় (ঐচ্ছিক):
+                    </label>
+                    <input
+                      type="text"
+                      value={viewerLabel}
+                      onChange={(e) => setViewerLabel(e.target.value)}
+                      placeholder="যেমন: ম্যানেজার"
+                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-sky-500 outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      অনুমোদিত ভিউয়ার পিন কোড *
+                    </label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={10}
+                      value={viewerPin}
+                      onChange={(e) => setViewerPin(e.target.value)}
+                      placeholder="ভিউয়ার পিন লিখুন"
+                      required
+                      autoFocus
+                      className="w-full px-4 py-3 text-center text-xl tracking-widest font-mono font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-sky-500 outline-none"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={loading || !viewerPin}
+                    className="w-full py-3 bg-sky-600 hover:bg-sky-700 disabled:bg-sky-300 text-white rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-2 shadow-xs"
+                  >
+                    <Eye className="w-4 h-4" />
+                    <span>{loading ? 'যাচাই করা হচ্ছে...' : 'ভিউয়ার পিন দিয়ে প্রবেশ করুন'}</span>
+                  </button>
+                </form>
+              )}
+
               {/* TAB 2: USER / TENANT LOGIN */}
               {activeTab === 'user' && (
                 <form onSubmit={handleUserLogin} className="space-y-3.5">
-                  <div className="flex bg-slate-100 p-1 rounded-xl gap-1 text-xs font-medium">
+                  <div className="flex bg-slate-100 p-1 rounded-xl gap-1 text-[11px] font-medium">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserLoginType('tenant_pin');
+                        setErrorMsg('');
+                        setPendingState(null);
+                      }}
+                      className={`flex-1 py-1.5 px-1 rounded-lg transition-colors flex items-center justify-center gap-1 ${
+                        userLoginType === 'tenant_pin'
+                          ? 'bg-white text-indigo-700 font-bold shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>রুম + পিন</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -868,14 +1128,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         setErrorMsg('');
                         setPendingState(null);
                       }}
-                      className={`flex-1 py-1.5 rounded-lg transition-colors flex items-center justify-center gap-1.5 ${
+                      className={`flex-1 py-1.5 px-1 rounded-lg transition-colors flex items-center justify-center gap-1 ${
                         userLoginType === 'tenant'
                           ? 'bg-white text-blue-700 font-bold shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
                       <Home className="w-3.5 h-3.5" />
-                      <span>ভাড়াটিয়া লগইন (অনুমতিসহ)</span>
+                      <span>Google অনুরোধ</span>
                     </button>
                     <button
                       type="button"
@@ -884,7 +1144,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         setErrorMsg('');
                         setPendingState(null);
                       }}
-                      className={`flex-1 py-1.5 rounded-lg transition-colors flex items-center justify-center gap-1.5 ${
+                      className={`flex-1 py-1.5 px-1 rounded-lg transition-colors flex items-center justify-center gap-1 ${
                         userLoginType === 'general'
                           ? 'bg-white text-blue-700 font-bold shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -895,10 +1155,55 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     </button>
                   </div>
 
-                  {userLoginType === 'tenant' ? (
+                  {userLoginType === 'tenant_pin' ? (
+                    <div className="space-y-3">
+                      <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl text-[11px] text-indigo-950 leading-relaxed">
+                        <strong>Gmail ছাড়াই লগইন:</strong> মূল এডমিন (হৃদয়)-এর দেওয়া আপনার রুম নম্বর ও গোপন রুম পিন দিয়ে শুধুমাত্র আপনার নিজের রুমের বিল, পেমেন্ট ও রসিদ দেখতে পারবেন।
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          আপনার রুম নম্বর (১–৩৫):
+                        </label>
+                        <select
+                          value={roomNoInput}
+                          onChange={(e) => {
+                            setRoomNoInput(Number(e.target.value));
+                            setErrorMsg('');
+                          }}
+                          className="w-full px-3 py-2.5 text-sm font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 bg-white"
+                        >
+                          {Array.from({ length: 35 }, (_, i) => i + 1).map((no) => {
+                            const fl = ROOM_FLOOR_MAP[no] || 2;
+                            return (
+                              <option key={no} value={no}>
+                                রুম {formatNum(no, true)} ({FLOOR_NAMES_BN[fl]})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          রুমের গোপন পিন কোড *
+                        </label>
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          maxLength={10}
+                          value={tenantPinInput}
+                          onChange={(e) => setTenantPinInput(e.target.value)}
+                          placeholder="এডমিনের দেওয়া পিন লিখুন"
+                          required
+                          className="w-full px-4 py-3 text-center text-xl tracking-widest font-mono font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none"
+                        />
+                      </div>
+                    </div>
+                  ) : userLoginType === 'tenant' ? (
                     <>
                       <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 flex items-center justify-between gap-2">
-                        <span>ভাড়াটিয়া লগইনের জন্য এডমিনের অনুমতি প্রয়োজন।</span>
+                        <span>Google যাচাই লগইনের জন্য এডমিনের অনুমতি প্রয়োজন।</span>
                         {selectedRoomApproval?.status === 'approved' ? (
                           <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded font-bold shrink-0">
                             ✓ অনুমোদিত
@@ -991,6 +1296,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <span>
                       {loading
                         ? 'যাচাই করা হচ্ছে...'
+                        : userLoginType === 'tenant_pin'
+                        ? 'রুম পিন দিয়ে প্রবেশ করুন'
                         : userLoginType === 'tenant'
                         ? selectedRoomApproval?.status === 'approved'
                           ? 'ভাড়াটিয়া হিসেবে প্রবেশ করুন'

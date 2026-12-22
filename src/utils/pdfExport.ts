@@ -99,29 +99,43 @@ async function captureA4GridCanvas(el: HTMLElement, scale: number = 2.4): Promis
   });
 }
 
+export type ReceiptPaperSize = 'a6' | 'a5';
+
 /**
- * Export a single receipt element to an exact A6 (105mm x 148mm) PDF file
+ * Export a single receipt element to an exact A6 (105x148mm) or A5 (148x210mm) PDF file
  */
-export async function downloadA6ReceiptPdf(element: HTMLElement, filename: string): Promise<void> {
+export async function downloadReceiptPdf(
+  element: HTMLElement,
+  filename: string,
+  paperSize: ReceiptPaperSize = 'a6'
+): Promise<void> {
+  const captureWidth = paperSize === 'a5' ? 560 : 420;
   const canvas = await html2canvas(element, {
     scale: 3,
     useCORS: true,
     backgroundColor: '#ffffff',
     logging: false,
     ignoreElements: (el) => el.classList.contains('no-print'),
+    onclone: (_clonedDoc, clonedEl) => {
+      clonedEl.style.width = `${captureWidth}px`;
+      clonedEl.style.minWidth = `${captureWidth}px`;
+      clonedEl.style.maxWidth = `${captureWidth}px`;
+      clonedEl.style.backgroundColor = '#ffffff';
+      clonedEl.style.boxShadow = 'none';
+    },
   });
 
   const imgData = canvas.toDataURL('image/png', 1.0);
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
-    format: 'a6', // 105mm x 148mm
+    format: paperSize,
     compress: true,
   });
 
-  const pageWidth = doc.internal.pageSize.getWidth(); // 105mm
-  const pageHeight = doc.internal.pageSize.getHeight(); // 148mm
-  const margin = 4;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = paperSize === 'a5' ? 5 : 3;
   const maxW = pageWidth - margin * 2;
   const maxH = pageHeight - margin * 2;
 
@@ -136,12 +150,21 @@ export async function downloadA6ReceiptPdf(element: HTMLElement, filename: strin
 }
 
 /**
- * Export a single A6 receipt as a crisp JPEG image for Android/iPhone Phone Gallery
+ * Backward-compatible A6 PDF helper
+ */
+export async function downloadA6ReceiptPdf(element: HTMLElement, filename: string): Promise<void> {
+  return downloadReceiptPdf(element, filename, 'a6');
+}
+
+/**
+ * Export a single A6 or A5 receipt as a crisp JPEG image for Android/iPhone Phone Gallery
  */
 export async function exportA6ReceiptGalleryImage(
   element: HTMLElement,
-  filename: string
+  filename: string,
+  paperSize: ReceiptPaperSize = 'a6'
 ): Promise<GalleryImageItem> {
+  const captureWidth = paperSize === 'a5' ? 560 : 420;
   const canvas = await html2canvas(element, {
     scale: 3,
     useCORS: true,
@@ -149,9 +172,11 @@ export async function exportA6ReceiptGalleryImage(
     logging: false,
     ignoreElements: (el) => el.classList.contains('no-print'),
     onclone: (_clonedDoc, clonedEl) => {
-      clonedEl.style.width = '420px';
-      clonedEl.style.minWidth = '420px';
+      clonedEl.style.width = `${captureWidth}px`;
+      clonedEl.style.minWidth = `${captureWidth}px`;
+      clonedEl.style.maxWidth = `${captureWidth}px`;
       clonedEl.style.backgroundColor = '#ffffff';
+      clonedEl.style.boxShadow = 'none';
     },
   });
 

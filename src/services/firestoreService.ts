@@ -33,7 +33,10 @@ import {
   JointMeterRecord,
   PaymentRecord,
   Room,
+  SharedAdminRecord,
+  SharedAdminStatus,
   TenantLoginApproval,
+  TenantPinStatusRecord,
 } from '../types';
 import { DEFAULT_SETTINGS, ROOM_FLOOR_MAP, getFresh35Rooms } from '../constants';
 
@@ -167,7 +170,7 @@ export function sanitizeSharedMeterPayload(rec: JointMeterRecord) {
   return {
     id: safeId(rec.id, `shared-${Date.now()}`),
     groupIndex: safeInt(rec.groupIndex, 1, 50, 1),
-    groupName: clampStr(rec.groupName || 'ডাইনিং সাব-মিটার', 120),
+    groupName: clampStr(rec.groupName || 'ডাইনিং সাবমিটার', 120),
     rooms,
     month: safeMonth(rec.month),
     prev: safeNum(rec.prev, 0),
@@ -1620,3 +1623,257 @@ export async function deleteCloudBackupSnapshot(id: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+// --- Shared Admin (Read-Only Viewer) & Tenant Room PIN Firestore Metadata (PBKDF2 hashed, zero plaintext PINs) ---
+interface StoredSharedAdminFirestore extends SharedAdminRecord {
+  pinSalt: string;
+  pinHash: string;
+  algorithm: 'salted-sha256' | 'pbkdf2-sha256';
+  createdByUid: string;
+}
+
+interface StoredTenantPinFirestore extends TenantPinStatusRecord {
+  pinSalt: string;
+  pinHash: string;
+  algorithm: 'salted-sha256' | 'pbkdf2-sha256';
+  updatedByUid: string;
+}
+
+function stripSharedAdminSecrets(data: Record<string, unknown>, id: string): SharedAdminRecord {
+  const statusRaw = String(data.status || 'pending');
+  const status: SharedAdminStatus = ['pending', 'approved', 'suspended', 'revoked'].includes(statusRaw)
+    ? (statusRaw as SharedAdminStatus)
+    : 'pending';
+  return {
+    id: clampStr(data.id || id, 128),
+    label: clampStr(data.label || 'ভিউয়ার', 80),
+    note: clampStr(data.note || '', 200),
+    status,
+    hasPin: Boolean(data.pinHash && data.pinSalt),
+    failedAttempts: Number(data.failedAttempts || 0),
+    lockedUntil: (data.lockedUntil as string | null) || null,
+    createdAt: safeIso(data.createdAt),
+    updatedAt: safeIso(data.updatedAt),
+    approvedAt: (data.approvedAt as string | null) || null,
+    revokedAt: (data.revokedAt as string | null) || null,
+    lastLoginAt: (data.lastLoginAt as string | null) || null,
+    createdByUid: clampStr(data.createdByUid || '', 128),
+  };
+}
+
+function stripTenantPinSecrets(data: Record<string, unknown>, docId: string): TenantPinStatusRecord {
+  const roomNo = safeInt(data.roomNo ?? docId.replace(/^room-/, ''), 1, 35, 1);
+  return {
+    roomId: `room-${roomNo}`,
+    roomNo,
+    status: data.status === 'active' ? 'active' : 'revoked',
+    hasPin: Boolean(data.pinHash && data.pinSalt),
+    failedAttempts: Number(data.failedAttempts || 0),
+    lockedUntil: (data.lockedUntil as string | null) || null,
+    updatedAt: safeIso(data.updatedAt),
+    updatedByUid: clampStr(data.updatedByUid || '', 128),
+  };
+}
+
+export async function fetchSharedAdminsFromFirestore(): Promise<SharedAdminRecord[]> {
+  try {
+    const snap = await getDocs(collection(db, 'sharedAdmins'));
+    return snap.docs
+      .map((d) => stripSharedAdminSecrets(d.data() as Record<string, unknown>, d.id))
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'sharedAdmins');
+  }
+}
+
+export async function saveSharedAdminToFirestore(
+  label: string,
+  pin: string,
+  createdByUid: string,
+  note = '',
+  autoApprove = false
+): Promise<SharedAdminRecord> {
+  const id = safeId(`viewer-${Date.now()}-${generateHexSalt(3)}`, `viewer-${Date.now()}`);
+  const nowIso = new Date().toISOString();
+  const pinSalt = generateHexSalt(16);
+  const { hash, algorithm } = await computePinHash(pin, pinSalt, 'pbkdf2-sha256');
+  const payload: StoredSharedAdminFirestore = {
+    id,
+    label: clampStr(label, 80),
+    note: clampStr(note, 200),
+    pinSalt,
+    pinHash: hash,
+    algorithm,
+    status: autoApprove ? 'approved' : 'pending',
+    hasPin: true,
+    failedAttempts: 0,
+    lockedUntil: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    approvedAt: autoApprove ? nowIso : null,
+    revokedAt: null,
+    lastLoginAt: null,
+    createdByUid: clampStr(createdByUid, 128),
+  };
+  // Only store schema-validated fields defined in firestore.rules
+  const firestoreDoc = {
+    id: payload.id,
+    label: payload.label,
+    note: payload.note || '',
+    pinSalt: payload.pinSalt,
+    pinHash: payload.pinHash,
+    algorithm: payload.algorithm,
+    status: payload.status,
+    failedAttempts: 0,
+    lockedUntil: null,
+    createdAt: payload.createdAt,
+    updatedAt: payload.updatedAt,
+    approvedAt: payload.approvedAt,
+    revokedAt: payload.revokedAt,
+    lastLoginAt: payload.lastLoginAt,
+    createdByUid: payload.createdByUid,
+  };
+  try {
+    await setDoc(doc(db, 'sharedAdmins', id), firestoreDoc);
+    return stripSharedAdminSecrets(firestoreDoc, id);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `sharedAdmins/${id}`);
+  }
+}
+
+export async function updateSharedAdminStatusInFirestore(
+  viewerId: string,
+  status: SharedAdminStatus
+): Promise<SharedAdminRecord> {
+  const id = safeId(viewerId, '');
+  if (!id) throw new Error('অবৈধ ভিউয়ার আইডি।');
+  const path = `sharedAdmins/${id}`;
+  try {
+    const snap = await getDoc(doc(db, 'sharedAdmins', id));
+    if (!snap.exists()) throw new Error('শেয়ার অ্যাডমিন ডকুমেন্ট পাওয়া যায়নি।');
+    const cur = snap.data() as Record<string, unknown>;
+    const nowIso = new Date().toISOString();
+    const updated: Record<string, unknown> = {
+      ...cur,
+      status,
+      updatedAt: nowIso,
+      approvedAt: status === 'approved' ? nowIso : cur.approvedAt ?? null,
+      revokedAt: status === 'revoked' ? nowIso : cur.revokedAt ?? null,
+    };
+    await setDoc(doc(db, 'sharedAdmins', id), updated);
+    return stripSharedAdminSecrets(updated, id);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function resetSharedAdminPinInFirestore(
+  viewerId: string,
+  newPin: string
+): Promise<SharedAdminRecord> {
+  const id = safeId(viewerId, '');
+  if (!id) throw new Error('অবৈধ ভিউয়ার আইডি।');
+  const path = `sharedAdmins/${id}`;
+  try {
+    const snap = await getDoc(doc(db, 'sharedAdmins', id));
+    if (!snap.exists()) throw new Error('শেয়ার অ্যাডমিন ডকুমেন্ট পাওয়া যায়নি।');
+    const cur = snap.data() as Record<string, unknown>;
+    const pinSalt = generateHexSalt(16);
+    const { hash, algorithm } = await computePinHash(newPin, pinSalt, 'pbkdf2-sha256');
+    const updated: Record<string, unknown> = {
+      ...cur,
+      pinSalt,
+      pinHash: hash,
+      algorithm,
+      failedAttempts: 0,
+      lockedUntil: null,
+      updatedAt: new Date().toISOString(),
+    };
+    await setDoc(doc(db, 'sharedAdmins', id), updated);
+    return stripSharedAdminSecrets(updated, id);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function fetchTenantPinStatusesFromFirestore(): Promise<TenantPinStatusRecord[]> {
+  try {
+    const snap = await getDocs(collection(db, 'tenantPinCredentials'));
+    return snap.docs
+      .map((d) => stripTenantPinSecrets(d.data() as Record<string, unknown>, d.id))
+      .sort((a, b) => a.roomNo - b.roomNo);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'tenantPinCredentials');
+  }
+}
+
+export async function saveTenantPinToFirestore(
+  roomNo: number,
+  pin: string,
+  updatedByUid: string
+): Promise<TenantPinStatusRecord> {
+  const cleanRoomNo = safeInt(roomNo, 1, 35, 1);
+  const roomId = `room-${cleanRoomNo}`;
+  const pinSalt = generateHexSalt(16);
+  const { hash, algorithm } = await computePinHash(pin, pinSalt, 'pbkdf2-sha256');
+  const firestoreDoc = {
+    roomId,
+    roomNo: cleanRoomNo,
+    pinSalt,
+    pinHash: hash,
+    algorithm,
+    status: 'active' as const,
+    failedAttempts: 0,
+    lockedUntil: null,
+    updatedAt: new Date().toISOString(),
+    updatedByUid: clampStr(updatedByUid, 128),
+  };
+  try {
+    await setDoc(doc(db, 'tenantPinCredentials', roomId), firestoreDoc);
+    return stripTenantPinSecrets(firestoreDoc, roomId);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `tenantPinCredentials/${roomId}`);
+  }
+}
+
+export async function revokeTenantPinInFirestore(
+  roomNo: number,
+  updatedByUid: string
+): Promise<TenantPinStatusRecord> {
+  const cleanRoomNo = safeInt(roomNo, 1, 35, 1);
+  const roomId = `room-${cleanRoomNo}`;
+  const path = `tenantPinCredentials/${roomId}`;
+  try {
+    const snap = await getDoc(doc(db, 'tenantPinCredentials', roomId));
+    const existing = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+    const dummySalt = generateHexSalt(16);
+    const dummyHash = await computePinHash(generateHexSalt(16), dummySalt, 'pbkdf2-sha256');
+    const firestoreDoc = {
+      roomId,
+      roomNo: cleanRoomNo,
+      pinSalt: (existing?.pinSalt as string) || dummySalt,
+      pinHash: (existing?.pinHash as string) || dummyHash.hash,
+      algorithm: (existing?.algorithm as 'salted-sha256' | 'pbkdf2-sha256') || dummyHash.algorithm,
+      status: 'revoked' as const,
+      failedAttempts: 0,
+      lockedUntil: null,
+      updatedAt: new Date().toISOString(),
+      updatedByUid: clampStr(updatedByUid, 128),
+    };
+    await setDoc(doc(db, 'tenantPinCredentials', roomId), firestoreDoc);
+    return stripTenantPinSecrets(firestoreDoc, roomId);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export function subscribeSharedAdminReadOnlyRealtime(
+  onUpdate: (partial: Partial<AppDatabase>) => void,
+  onError?: (errInfo: FirestoreErrorInfo) => void
+): Unsubscribe {
+  return subscribeAdminFirestoreRealtime(onUpdate, undefined, onError);
+}
+
+// Keep TypeScript happy about StoredTenantPinFirestore type documentation
+export type { StoredTenantPinFirestore };
+

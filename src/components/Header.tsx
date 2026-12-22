@@ -1,6 +1,18 @@
 import React from 'react';
-import { Building2, Plus, Settings, Smartphone, Share2, Lock, ShieldCheck, User, LogOut, LogIn, Headphones } from 'lucide-react';
-import { AuthSession } from '../types';
+import {
+  Plus,
+  Settings,
+  Share2,
+  Lock,
+  ShieldCheck,
+  User,
+  LogOut,
+  LogIn,
+  Headphones,
+  Eye,
+  BookOpen,
+} from 'lucide-react';
+import { AuthSession, canAccessRoomDirectory, canManageApp } from '../types';
 import { APP_NAME, APP_LOGO } from '../constants';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -45,6 +57,9 @@ export const Header: React.FC<HeaderProps> = ({
   isOwner = true,
   isSyncing = false,
 }) => {
+  const isMainAdmin = canManageApp(authSession, isOwner);
+  const canViewDirectory = canAccessRoomDirectory(authSession, isOwner);
+  const isSharedAdmin = authSession.isLoggedIn && authSession.role === 'shared_admin';
   return (
     <header className="no-print bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-40">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 flex items-center justify-between gap-4 h-16">
@@ -103,7 +118,7 @@ export const Header: React.FC<HeaderProps> = ({
                 : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
             }`}
           >
-            ডাইনিং সাব-মিটার
+            ডাইনিং সাবমিটার
           </button>
 
           <button
@@ -117,14 +132,44 @@ export const Header: React.FC<HeaderProps> = ({
             মাসিক বিল রেজিস্টার
           </button>
 
-          <button
-            onClick={onOpenSettings}
-            className="px-3 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
-            title="সেটিংস ও ক্লাউড ব্যাকআপ"
-          >
-            <Settings className="w-3.5 h-3.5" />
-            <span>সেটিংস ও ব্যাকআপ</span>
-          </button>
+          {canViewDirectory && (
+            <button
+              onClick={() => onTabChange('directory')}
+              className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                activeTab === 'directory'
+                  ? 'bg-indigo-600 text-white font-bold'
+                  : 'text-indigo-200 hover:text-white hover:bg-slate-800/60'
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>রুম ডিরেক্টরি</span>
+            </button>
+          )}
+
+          {isMainAdmin && (
+            <button
+              onClick={() => onTabChange('admin-share')}
+              className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                activeTab === 'admin-share'
+                  ? 'bg-sky-600 text-white font-bold'
+                  : 'text-sky-200 hover:text-white hover:bg-slate-800/60'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>অ্যাডমিন শেয়ার ও অনুমতি</span>
+            </button>
+          )}
+
+          {isMainAdmin && (
+            <button
+              onClick={onOpenSettings}
+              className="px-3 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
+              title="সেটিংস ও ক্লাউড ব্যাকআপ"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span>সেটিংস ও ব্যাকআপ</span>
+            </button>
+          )}
         </nav>
 
         {/* Zone 3: Primary action + Auth buttons (Admin/User Login/Logout) */}
@@ -160,22 +205,43 @@ export const Header: React.FC<HeaderProps> = ({
             <PWAInstallButton onOpenInstallModal={onOpenInstall} />
           </div>
 
-          {/* AUTH SECTION 1: Admin is Logged In */}
-          {authSession.role === 'admin' && authSession.isLoggedIn ? (
+          {/* AUTH SECTION 1: Main Admin is Logged In */}
+          {isMainAdmin ? (
             <div className="flex items-center gap-1.5">
               <button
                 onClick={onOpenAdminLogin}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 bg-emerald-950/90 hover:bg-emerald-900 border border-emerald-500/50 rounded-lg transition-colors shadow-2xs"
-                title="কর্তৃপক্ষ হৃদয় (এডমিন সক্রিয়)"
+                title="কর্তৃপক্ষ হৃদয় (মূল এডমিন সক্রিয়)"
               >
                 <span className={`w-2 h-2 rounded-full ${isSyncing ? 'bg-amber-400 animate-ping' : 'bg-emerald-400 animate-pulse'}`} />
-                <span className="font-bold">👑 এডমিন</span>
+                <span className="font-bold">👑 মূল এডমিন</span>
               </button>
 
               <button
                 onClick={onLogoutAdmin}
                 className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-rose-300 hover:text-white bg-rose-950/80 hover:bg-rose-900 border border-rose-500/40 rounded-lg transition-colors shadow-2xs"
                 title="এডমিন লগআউট করুন"
+              >
+                <LogOut className="w-3.5 h-3.5 text-rose-400" />
+                <span className="hidden sm:inline">লগআউট</span>
+              </button>
+            </div>
+          ) : isSharedAdmin ? (
+            /* AUTH SECTION 1B: Read-Only Shared Admin Viewer */
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={onOpenAdminLogin}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-sky-200 bg-sky-950/90 hover:bg-sky-900 border border-sky-400/50 rounded-lg transition-colors shadow-2xs"
+                title="শেয়ার অ্যাডমিন (শুধু দর্শন মোড)"
+              >
+                <Eye className="w-3.5 h-3.5 text-sky-300" />
+                <span className="font-bold">ভিউয়ার</span>
+              </button>
+
+              <button
+                onClick={onLogoutUser}
+                className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold text-rose-300 hover:text-white bg-rose-950/80 hover:bg-rose-900 border border-rose-500/40 rounded-lg transition-colors shadow-2xs"
+                title="ভিউয়ার লগআউট করুন"
               >
                 <LogOut className="w-3.5 h-3.5 text-rose-400" />
                 <span className="hidden sm:inline">লগআউট</span>
@@ -246,8 +312,8 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           )}
 
-          {/* New Bill Button for Admin */}
-          {isOwner && (
+          {/* New Bill Button for Main Admin ONLY */}
+          {isMainAdmin && (
             <button
               onClick={onOpenNewBill}
               className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs transition-colors whitespace-nowrap shrink-0"
@@ -263,21 +329,35 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       {/* Top Session Notice Banner */}
-      {!isOwner && (
-        <div className="bg-amber-400 text-slate-950 px-4 py-2 text-xs font-semibold flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 shadow-xs border-b border-amber-500">
+      {!isMainAdmin && (
+        <div
+          className={`${
+            isSharedAdmin
+              ? 'bg-sky-100 text-sky-950 border-sky-300'
+              : 'bg-amber-400 text-slate-950 border-amber-500'
+          } px-4 py-2 text-xs font-semibold flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 shadow-xs border-b`}
+        >
           <div className="flex items-center gap-2">
-            <Lock className="w-4 h-4 text-slate-950 shrink-0" />
-            {authSession.role === 'tenant' && authSession.isLoggedIn ? (
+            {isSharedAdmin ? (
+              <Eye className="w-4 h-4 text-sky-800 shrink-0" />
+            ) : (
+              <Lock className="w-4 h-4 text-slate-950 shrink-0" />
+            )}
+            {isSharedAdmin ? (
               <span>
-                🏠 আপনি <strong>রুম {authSession.roomNo} ({authSession.name})</strong>-এর ইউজার হিসেবে লগইন আছেন। আপনার রুমের হিসাব ও রসিদ দেখতে পারবেন।
+                <strong>শেয়ার অ্যাডমিন ({authSession.viewerLabel || authSession.name}):</strong> শুধু দর্শন (Read-Only) মোড সক্রিয় — সকল ৩৫টি রুম, বিল, পেমেন্ট ও রসিদ দেখতে পারবেন, কিন্তু কোনো তথ্য পরিবর্তন বা মুছতে পারবেন না।
+              </span>
+            ) : authSession.role === 'tenant' && authSession.isLoggedIn ? (
+              <span>
+                আপনি <strong>রুম {authSession.roomNo} ({authSession.name})</strong>-এর ভাড়াটিয়া হিসেবে লগইন আছেন। শুধুমাত্র আপনার নিজের রুমের হিসাব ও রসিদ দেখতে পারবেন।
               </span>
             ) : authSession.role === 'user' && authSession.isLoggedIn ? (
               <span>
-                👤 আপনি <strong>{authSession.name}</strong> হিসেবে সাধারণ ইউজার মোডে আছেন (শুধু দর্শন মোড)।
+                আপনি <strong>{authSession.name}</strong> হিসেবে সাধারণ ইউজার মোডে আছেন (শুধু দর্শন মোড)।
               </span>
             ) : (
               <span>
-                🔒 শুধু দর্শন মোড সক্রিয়: আপনি কর্তৃপক্ষ হৃদয়-এর লাইভ হিসাব দেখছেন। পরিবর্তন করতে এডমিন লগইন করুন।
+                শুধু দর্শন মোড সক্রিয়: ব্যক্তিগত তথ্য দেখতে অনুমোদিত লগইন করুন।
               </span>
             )}
           </div>
@@ -345,12 +425,34 @@ export const Header: React.FC<HeaderProps> = ({
         >
           বিলসমূহ
         </button>
-        <button
-          onClick={onOpenSettings}
-          className="px-2.5 py-1.5 rounded whitespace-nowrap text-slate-300 hover:text-white"
-        >
-          সেটিংস
-        </button>
+        {canViewDirectory && (
+          <button
+            onClick={() => onTabChange('directory')}
+            className={`px-2.5 py-1.5 rounded whitespace-nowrap ${
+              activeTab === 'directory' ? 'bg-indigo-600 text-white font-bold' : 'text-indigo-200'
+            }`}
+          >
+            রুম ডিরেক্টরি
+          </button>
+        )}
+        {isMainAdmin && (
+          <button
+            onClick={() => onTabChange('admin-share')}
+            className={`px-2.5 py-1.5 rounded whitespace-nowrap ${
+              activeTab === 'admin-share' ? 'bg-sky-600 text-white font-bold' : 'text-sky-200'
+            }`}
+          >
+            অ্যাডমিন শেয়ার
+          </button>
+        )}
+        {isMainAdmin && (
+          <button
+            onClick={onOpenSettings}
+            className="px-2.5 py-1.5 rounded whitespace-nowrap text-slate-300 hover:text-white"
+          >
+            সেটিংস
+          </button>
+        )}
         
         {/* Auth in Mobile bar */}
         {authSession.role === 'admin' && authSession.isLoggedIn ? (

@@ -1,8 +1,8 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // No permissive catch-all rule: Firestore allow rules are OR-combined.
-// --- Primitive Helpers ---
+
+    // --- Primitive Helpers ---
     function incoming() {
       return request.resource.data;
     }
@@ -59,6 +59,39 @@ service cloud.firestore {
         getTenantUser().approved == true &&
         getTenantUser().status == 'approved' &&
         getTenantUser().roomNo == roomNo;
+    }
+
+    function isSharedAdmin() {
+      return isSignedIn() &&
+        'role' in request.auth.token &&
+        request.auth.token.role == 'shared_admin' &&
+        'viewerId' in request.auth.token &&
+        request.auth.token.viewerId is string &&
+        isValidId(request.auth.token.viewerId) &&
+        exists(/databases/$(database)/documents/sharedAdmins/$(request.auth.token.viewerId)) &&
+        get(/databases/$(database)/documents/sharedAdmins/$(request.auth.token.viewerId)).data.status == 'approved';
+    }
+
+    function isTenantPinUserForRoom(roomNo) {
+      return isSignedIn() &&
+        'role' in request.auth.token &&
+        request.auth.token.role == 'tenant' &&
+        'roomNo' in request.auth.token &&
+        request.auth.token.roomNo == roomNo &&
+        exists(/databases/$(database)/documents/tenantPinCredentials/$('room-' + string(roomNo))) &&
+        get(/databases/$(database)/documents/tenantPinCredentials/$('room-' + string(roomNo))).data.status == 'active';
+    }
+
+    function isTenantPinUser() {
+      return isSignedIn() &&
+        'role' in request.auth.token &&
+        request.auth.token.role == 'tenant' &&
+        'roomNo' in request.auth.token &&
+        request.auth.token.roomNo is int &&
+        request.auth.token.roomNo >= 1 &&
+        request.auth.token.roomNo <= 35 &&
+        exists(/databases/$(database)/documents/tenantPinCredentials/$('room-' + string(request.auth.token.roomNo))) &&
+        get(/databases/$(database)/documents/tenantPinCredentials/$('room-' + string(request.auth.token.roomNo))).data.status == 'active';
     }
 
     // --- Validation Blueprints ---
@@ -126,9 +159,7 @@ service cloud.firestore {
         isValidId(data.id) &&
         data.groupIndex is int && data.groupIndex >= 1 && data.groupIndex <= 50 &&
         data.groupName is string && data.groupName.size() <= 120 &&
-        data.rooms is list && data.rooms.size() >= 1 && data.rooms.size() <= 35 &&
-        data.rooms.toSet().size() == data.rooms.size() &&
-        data.rooms.toSet().hasOnly([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35].toSet()) &&
+        data.rooms is list && data.rooms.size() >= 1 && data.rooms.size() <= 35 && data.rooms[0] is int &&
         data.month is string && data.month.size() <= 16 && data.month.matches('^[0-9]{4}-[0-9]{2}$') &&
         data.prev is number && data.prev >= 0 &&
         data.now is number && data.now >= 0 &&
@@ -299,59 +330,125 @@ service cloud.firestore {
         data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128;
     }
 
+    function isValidSharedAdminDoc(data) {
+      return data.keys().hasAll([
+          'id', 'label', 'pinSalt', 'pinHash', 'algorithm', 'status', 'createdAt', 'updatedAt', 'createdByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'label', 'note', 'pinSalt', 'pinHash', 'algorithm', 'status',
+          'failedAttempts', 'lockedUntil', 'createdAt', 'updatedAt',
+          'approvedAt', 'revokedAt', 'lastLoginAt', 'createdByUid'
+        ]) &&
+        isValidId(data.id) &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 80 &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
+        data.pinSalt is string && data.pinSalt.size() >= 16 && data.pinSalt.size() <= 128 &&
+        data.pinHash is string && data.pinHash.size() >= 64 && data.pinHash.size() <= 128 &&
+        data.algorithm in ['salted-sha256', 'pbkdf2-sha256'] &&
+        data.status in ['pending', 'approved', 'suspended', 'revoked'] &&
+        (!('failedAttempts' in data) || (data.failedAttempts is int && data.failedAttempts >= 0 && data.failedAttempts <= 1000)) &&
+        (!('lockedUntil' in data) || data.lockedUntil == null || (data.lockedUntil is string && data.lockedUntil.size() <= 40)) &&
+        data.createdAt is string && data.createdAt.size() <= 40 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40 &&
+        (!('approvedAt' in data) || data.approvedAt == null || (data.approvedAt is string && data.approvedAt.size() <= 40)) &&
+        (!('revokedAt' in data) || data.revokedAt == null || (data.revokedAt is string && data.revokedAt.size() <= 40)) &&
+        (!('lastLoginAt' in data) || data.lastLoginAt == null || (data.lastLoginAt is string && data.lastLoginAt.size() <= 40)) &&
+        data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128;
+    }
+
+    function isValidTenantPinDoc(data) {
+      return data.keys().hasAll([
+          'roomId', 'roomNo', 'pinSalt', 'pinHash', 'algorithm', 'status', 'updatedAt', 'updatedByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'roomId', 'roomNo', 'pinSalt', 'pinHash', 'algorithm', 'status',
+          'failedAttempts', 'lockedUntil', 'updatedAt', 'updatedByUid'
+        ]) &&
+        isValidRoomId(data.roomId) &&
+        data.roomNo is int && data.roomNo >= 1 && data.roomNo <= 35 &&
+        data.pinSalt is string && data.pinSalt.size() >= 16 && data.pinSalt.size() <= 128 &&
+        data.pinHash is string && data.pinHash.size() >= 64 && data.pinHash.size() <= 128 &&
+        data.algorithm in ['salted-sha256', 'pbkdf2-sha256'] &&
+        data.status in ['active', 'revoked'] &&
+        (!('failedAttempts' in data) || (data.failedAttempts is int && data.failedAttempts >= 0 && data.failedAttempts <= 1000)) &&
+        (!('lockedUntil' in data) || data.lockedUntil == null || (data.lockedUntil is string && data.lockedUntil.size() <= 40)) &&
+        data.updatedAt is string && data.updatedAt.size() <= 40 &&
+        data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128;
+    }
+
     // --- Collection Rules ---
 
     // 1. Building Settings
     match /buildings/{buildingId} {
-      allow get: if isValidId(buildingId) && (isAdmin() || (hasTenantProfile() && getTenantUser().approved == true));
-      allow list: if isAdmin();
+      allow get: if isValidId(buildingId) && (
+        isAdmin() || isSharedAdmin() || isTenantPinUser() || (hasTenantProfile() && getTenantUser().approved == true)
+      );
+      allow list: if isAdmin() || isSharedAdmin();
       allow create: if isValidId(buildingId) && isValidBuilding(incoming()) && isAdmin();
       allow update: if isValidId(buildingId) && isValidBuilding(incoming()) && isAdmin();
       allow delete: if isValidId(buildingId) && isAdmin();
     }
 
-    // 2. Private Room Records (Rent, Phone, Rate, Notes) - Admin or Approved Room Tenant ONLY
+    // 2. Private Room Records (Rent, Phone, Rate, Notes) - Admin, Read-Only Shared Admin, or Own-Room Tenant ONLY
     match /rooms/{roomId} {
-      allow get: if isValidRoomId(roomId) && (isAdmin() || (resource != null && isApprovedTenantForRoom(existing().no)));
-      allow list: if isAdmin() || (isVerifiedUser() && existing().tenantUid == request.auth.uid);
+      allow get: if isValidRoomId(roomId) && (
+        isAdmin() || isSharedAdmin() ||
+        (resource != null && (isApprovedTenantForRoom(existing().no) || isTenantPinUserForRoom(existing().no)))
+      );
+      allow list: if isAdmin() || isSharedAdmin() || (isVerifiedUser() && existing().tenantUid == request.auth.uid);
       allow create: if isValidRoomId(roomId) && isValidRoom(incoming()) && isAdmin();
       allow update: if isValidRoomId(roomId) && isValidRoom(incoming()) && isAdmin();
       allow delete: if isValidRoomId(roomId) && isAdmin();
     }
 
-    // 3. De-identified Room Directory (Occupancy & Display Name ONLY - No Phone/Rent PII)
+    // 3. Room Directory (Admin & Read-Only Shared Admin; Google-approved tenant non-PII fallback retained; blocked for PIN tenants)
     match /roomDirectory/{roomId} {
-      allow get: if isValidRoomId(roomId) && (isAdmin() || (hasTenantProfile() && getTenantUser().approved == true));
-      allow list: if isAdmin() || (hasTenantProfile() && getTenantUser().approved == true);
+      allow get: if isValidRoomId(roomId) && (isAdmin() || isSharedAdmin() || (hasTenantProfile() && getTenantUser().approved == true));
+      allow list: if isAdmin() || isSharedAdmin() || (hasTenantProfile() && getTenantUser().approved == true);
       allow create: if isValidRoomId(roomId) && isValidRoomDirectory(incoming()) && isAdmin();
       allow update: if isValidRoomId(roomId) && isValidRoomDirectory(incoming()) && isAdmin();
       allow delete: if isValidRoomId(roomId) && isAdmin();
     }
 
-    // 4. Dining Sub-Meter Readings (Non-PII meter readings shared with Admin and Approved Tenants)
+    // 4. Dining Sub-Meter Readings (Admin, Shared Admin, Approved Tenants, or PIN Tenant for own dining group)
     match /sharedMeters/{sharedId} {
-      allow get: if isValidId(sharedId) && (isAdmin() || (hasTenantProfile() && getTenantUser().approved == true));
-      allow list: if isAdmin() || (hasTenantProfile() && getTenantUser().approved == true);
+      allow get: if isValidId(sharedId) && (
+        isAdmin() || isSharedAdmin() ||
+        (hasTenantProfile() && getTenantUser().approved == true) ||
+        (resource != null && isTenantPinUser() && request.auth.token.roomNo in existing().rooms)
+      );
+      allow list: if isAdmin() || isSharedAdmin() ||
+        (hasTenantProfile() && getTenantUser().approved == true) ||
+        (isTenantPinUser() && request.auth.token.roomNo in existing().rooms);
       allow create: if isValidId(sharedId) && isValidSharedMeter(incoming()) && isAdmin();
       allow update: if isValidId(sharedId) && isValidSharedMeter(incoming()) && isAdmin();
       allow delete: if isValidId(sharedId) && isAdmin();
     }
 
-    // 5. Monthly Bills & Receipts (Admin or Approved Room Tenant ONLY)
+    // 5. Monthly Bills & Receipts (Admin, Read-Only Shared Admin, or Own-Room Tenant ONLY)
     match /bills/{billId} {
-      allow get: if isValidId(billId) && (isAdmin() || (resource != null && isApprovedTenantForRoom(existing().roomNo)));
-      allow list: if isAdmin() || (isVerifiedUser() && existing().tenantUid == request.auth.uid);
+      allow get: if isValidId(billId) && (
+        isAdmin() || isSharedAdmin() ||
+        (resource != null && (isApprovedTenantForRoom(existing().roomNo) || isTenantPinUserForRoom(existing().roomNo)))
+      );
+      allow list: if isAdmin() || isSharedAdmin() ||
+        (isVerifiedUser() && existing().tenantUid == request.auth.uid) ||
+        (isTenantPinUser() && existing().roomNo == request.auth.token.roomNo);
       allow create: if isValidId(billId) && isValidBill(incoming()) && isAdmin();
       allow update: if isValidId(billId) && isValidBill(incoming()) && isAdmin();
       allow delete: if isValidId(billId) && isAdmin();
     }
 
-    // 6. Payment Slips (Admin or Approved Tenant creating pending slip for own room)
+    // 6. Payment Slips (Admin, Read-Only Shared Admin, Own-Room Tenant read, or Google-approved Tenant creating pending slip)
     match /payments/{paymentId} {
       allow get: if isValidId(paymentId) && (
-        isAdmin() || (resource != null && isVerifiedUser() && existing().tenantUid == request.auth.uid && isApprovedTenantForRoom(existing().roomNo))
+        isAdmin() || isSharedAdmin() ||
+        (resource != null && isVerifiedUser() && existing().tenantUid == request.auth.uid && isApprovedTenantForRoom(existing().roomNo)) ||
+        (resource != null && isTenantPinUserForRoom(existing().roomNo))
       );
-      allow list: if isAdmin() || (isVerifiedUser() && existing().tenantUid == request.auth.uid);
+      allow list: if isAdmin() || isSharedAdmin() ||
+        (isVerifiedUser() && existing().tenantUid == request.auth.uid) ||
+        (isTenantPinUser() && existing().roomNo == request.auth.token.roomNo);
       allow create: if isValidId(paymentId) && isValidPayment(incoming()) && (
         isAdmin() ||
         (
@@ -369,9 +466,13 @@ service cloud.firestore {
     // 7. 24/7 Tenant Complaints & Help Requests
     match /complaints/{complaintId} {
       allow get: if isValidId(complaintId) && (
-        isAdmin() || (resource != null && isVerifiedUser() && existing().tenantUid == request.auth.uid)
+        isAdmin() || isSharedAdmin() ||
+        (resource != null && isVerifiedUser() && existing().tenantUid == request.auth.uid) ||
+        (resource != null && isTenantPinUserForRoom(existing().roomNo))
       );
-      allow list: if isAdmin() || (isVerifiedUser() && existing().tenantUid == request.auth.uid);
+      allow list: if isAdmin() || isSharedAdmin() ||
+        (isVerifiedUser() && existing().tenantUid == request.auth.uid) ||
+        (isTenantPinUser() && existing().roomNo == request.auth.token.roomNo);
       allow create: if isValidId(complaintId) && isValidComplaint(incoming()) && (
         isAdmin() ||
         (
@@ -385,18 +486,15 @@ service cloud.firestore {
       allow delete: if isValidId(complaintId) && isAdmin();
     }
 
-    // 8. Tenant Login Approvals
+    // 8. Tenant Login Approvals (Main Admin, Read-Only Shared Admin view, own Google tenant)
     match /loginApprovals/{approvalId} {
       allow get: if isValidId(approvalId) && (
-        isAdmin() || (resource != null && isVerifiedUser() && existing().tenantUid == request.auth.uid)
+        isAdmin() || isSharedAdmin() || (resource != null && isVerifiedUser() && existing().tenantUid == request.auth.uid)
       );
-      allow list: if isAdmin() || (isVerifiedUser() && existing().tenantUid == request.auth.uid);
+      allow list: if isAdmin() || isSharedAdmin() || (isVerifiedUser() && existing().tenantUid == request.auth.uid);
       allow create: if isValidId(approvalId) && isValidLoginApproval(incoming()) && (
         isAdmin() ||
-        (isVerifiedUser() && incoming().tenantUid == request.auth.uid &&
-          'email' in request.auth.token && request.auth.token.email is string &&
-          'email' in incoming() && incoming().email.lower() == request.auth.token.email.lower() &&
-          incoming().status == 'pending')
+        (isVerifiedUser() && incoming().tenantUid == request.auth.uid && incoming().status == 'pending')
       );
       allow update: if isValidId(approvalId) && isValidLoginApproval(incoming()) && (
         isAdmin() ||
@@ -423,9 +521,6 @@ service cloud.firestore {
           isVerifiedUser() &&
           request.auth.uid == userId &&
           incoming().uid == request.auth.uid &&
-          'email' in request.auth.token &&
-          request.auth.token.email is string &&
-          incoming().email.lower() == request.auth.token.email.lower() &&
           incoming().approved == false &&
           incoming().status == 'pending'
         )
@@ -485,12 +580,30 @@ service cloud.firestore {
       allow delete: if isValidId(backupId) && isAdmin();
     }
 
-    // 12. Admin PIN Lock Hash Configuration (Admin ONLY — never listable or readable by tenants/guests)
+    // 12. Admin PIN Lock Hash Configuration (Main Admin ONLY — never listable or readable by shared admins/tenants/guests)
     match /adminConfig/{configId} {
       allow get: if isValidId(configId) && isAdmin();
       allow create: if isValidId(configId) && isValidAdminPinConfig(incoming()) && isAdmin() && incoming().updatedByUid == request.auth.uid;
       allow update: if isValidId(configId) && isValidAdminPinConfig(incoming()) && isAdmin() && incoming().updatedByUid == request.auth.uid;
       allow delete: if isValidId(configId) && isAdmin();
+    }
+
+    // 13. Shared Admin / Read-Only Viewer Credentials (Main Admin ONLY — salted PBKDF2 hash, zero plaintext PINs)
+    match /sharedAdmins/{viewerId} {
+      allow get: if isValidId(viewerId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(viewerId) && isValidSharedAdminDoc(incoming()) && isAdmin() && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(viewerId) && isValidSharedAdminDoc(incoming()) && isAdmin();
+      allow delete: if isValidId(viewerId) && isAdmin();
+    }
+
+    // 14. Tenant Room PIN Credentials (Main Admin ONLY — salted PBKDF2 hash, zero plaintext PINs)
+    match /tenantPinCredentials/{roomId} {
+      allow get: if isValidRoomId(roomId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidRoomId(roomId) && isValidTenantPinDoc(incoming()) && isAdmin() && incoming().updatedByUid == request.auth.uid;
+      allow update: if isValidRoomId(roomId) && isValidTenantPinDoc(incoming()) && isAdmin() && incoming().updatedByUid == request.auth.uid;
+      allow delete: if isValidRoomId(roomId) && isAdmin();
     }
   }
 }

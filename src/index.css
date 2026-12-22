@@ -139,16 +139,57 @@ textarea {
     line-height: 1.25 !important;
   }
 
-  /* Single A6 receipt print layout */
+  /* Single A6 receipt print layout (high-readability default) */
   .receipt-container,
   .a6-receipt-sheet {
     box-shadow: none !important;
-    border: 1.25px solid #1e293b !important;
+    border: 1.5px solid #000000 !important;
+    border-radius: 4px !important;
     margin: 0 auto !important;
-    max-width: 105mm !important;
-    width: 105mm !important;
-    min-height: 144mm !important;
-    padding: 12px !important;
+    max-width: 100mm !important;
+    width: 100mm !important;
+    min-height: 0 !important;
+    padding: 8px 10px !important;
+    color: #000000 !important;
+    background: #ffffff !important;
+    font-family: 'Hind Siliguri', system-ui, -apple-system, sans-serif !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    line-height: 1.32 !important;
+  }
+
+  /* Single A5 receipt print layout (larger option) */
+  .a5-receipt-sheet {
+    box-shadow: none !important;
+    border: 1.5px solid #000000 !important;
+    border-radius: 6px !important;
+    margin: 0 auto !important;
+    max-width: 140mm !important;
+    width: 140mm !important;
+    min-height: 0 !important;
+    padding: 14px 16px !important;
+    color: #000000 !important;
+    background: #ffffff !important;
+    font-family: 'Hind Siliguri', system-ui, -apple-system, sans-serif !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    line-height: 1.4 !important;
+  }
+
+  .a6-receipt-sheet table,
+  .a5-receipt-sheet table {
+    border-collapse: collapse !important;
+    width: 100% !important;
+  }
+
+  .a6-receipt-sheet *,
+  .a5-receipt-sheet * {
+    overflow-wrap: break-word !important;
+    word-break: normal !important;
   }
 
   /* 35-room A4 portrait utility bill sheet */

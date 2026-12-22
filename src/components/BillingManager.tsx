@@ -674,7 +674,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  ডাইনিং সাব-মিটার ভাগ
+                  ডাইনিং সাবমিটার ভাগ
                 </label>
                 <div className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg font-mono font-bold text-amber-700">
                   {formatCurrency(sharedElectricity, useBn)}
