@@ -305,7 +305,7 @@ export async function fetchFullDatabaseFromFirestore(db: Firestore) {
     complaints,
     loginApprovals,
     settings,
-    lastUpdated: String(settings.updatedAt || new Date().toISOString()),
+    lastUpdated: String((settings as any).updatedAt || new Date().toISOString()),
   };
 }
 

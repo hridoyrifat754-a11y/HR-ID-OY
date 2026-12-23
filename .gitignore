@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local/private data - never commit (PINs, session secrets, tenant info)
+data/
