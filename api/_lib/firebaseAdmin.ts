@@ -1,9 +1,19 @@
-import crypto from 'crypto';
-import { cert, getApps, initializeApp, App } from 'firebase-admin/app';
-import { getFirestore, Firestore } from 'firebase-admin/firestore';
+import crypto from 'node:crypto';
+import {
+  applicationDefault,
+  cert,
+  getApps,
+  initializeApp,
+  type App,
+  type ServiceAccount,
+} from 'firebase-admin/app';
+import { getAuth, type Auth } from 'firebase-admin/auth';
+import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 
+export const DEFAULT_PROJECT_ID = 'gen-lang-client-0368614825';
 export const FIREBASE_DATABASE_ID = 'ai-studio-e75d5a9a-b7b7-44fe-98a8-edbbf5a0e60d';
 export const BUILDING_DOC_ID = 'alam-khan-building';
+const ADMIN_APP_NAME = 'akb-vercel-admin';
 
 export const ROOM_FLOOR_MAP: Record<number, number> = {
   1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 34: 2, 35: 2,
@@ -13,6 +23,31 @@ export const ROOM_FLOOR_MAP: Record<number, number> = {
   25: 6, 26: 6, 27: 6, 28: 6, 29: 6, 30: 6, 31: 6, 32: 6,
   33: 7,
 };
+
+export type CredentialSource =
+  | 'service-account'
+  | 'service-account-json'
+  | 'service-account-base64'
+  | 'client-email-private-key'
+  | 'application-default'
+  | 'missing';
+
+export interface BackendHealthMeta {
+  firebaseConfigured: boolean;
+  credentialSource: CredentialSource;
+  projectId: string;
+  databaseId: string;
+  configErrorCode: string | null;
+}
+
+export interface FirebaseAdminServices {
+  app: App;
+  db: Firestore;
+  auth: Auth;
+  projectId: string;
+  databaseId: string;
+  credentialSource: CredentialSource;
+}
 
 export interface PinDoc {
   pinSalt?: string;
@@ -45,80 +80,293 @@ export interface TenantPinDoc extends PinDoc {
 const MAX_AUTH_ATTEMPTS = 5;
 const LOCK_DURATION_MS = 15 * 60 * 1000;
 
-let cachedServiceAccount: Record<string, any> | null = null;
-let cachedApp: App | null = null;
-let cachedDb: Firestore | null = null;
+interface ResolvedCredential {
+  source: CredentialSource;
+  projectId: string;
+  databaseId: string;
+  serviceAccount?: ServiceAccount;
+  useAdc?: boolean;
+  errorCode: string | null;
+}
 
-function parseServiceAccount(): Record<string, any> | null {
-  if (cachedServiceAccount) return cachedServiceAccount;
-  const raw = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
-  if (!raw) return null;
+function getEnv(name: string): string {
+  const val = process.env[name];
+  return typeof val === 'string' ? val.trim() : '';
+}
 
+function parseServiceAccountJson(raw: string): ServiceAccount | null {
   try {
-    const parsed = JSON.parse(raw);
-    if (parsed && parsed.project_id && parsed.private_key && parsed.client_email) {
-      if (typeof parsed.private_key === 'string') {
-        parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
-      }
-      cachedServiceAccount = parsed;
-      return parsed;
-    }
-  } catch {
-    // Try base64 fallback
-    try {
-      const decoded = Buffer.from(raw, 'base64').toString('utf-8');
-      const parsed = JSON.parse(decoded);
-      if (parsed && parsed.project_id && parsed.private_key && parsed.client_email) {
-        if (typeof parsed.private_key === 'string') {
-          parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
-        }
-        cachedServiceAccount = parsed;
-        return parsed;
-      }
-    } catch {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const projectId =
+      typeof parsed.project_id === 'string'
+        ? parsed.project_id.trim()
+        : typeof parsed.projectId === 'string'
+          ? parsed.projectId.trim()
+          : '';
+    const clientEmail =
+      typeof parsed.client_email === 'string'
+        ? parsed.client_email.trim()
+        : typeof parsed.clientEmail === 'string'
+          ? parsed.clientEmail.trim()
+          : '';
+    const privateKeyRaw =
+      typeof parsed.private_key === 'string'
+        ? parsed.private_key
+        : typeof parsed.privateKey === 'string'
+          ? parsed.privateKey
+          : '';
+    const privateKey = privateKeyRaw.replace(/\\n/g, '\n').trim();
+
+    if (!clientEmail || !privateKey || !privateKey.includes('BEGIN PRIVATE KEY')) {
       return null;
     }
+
+    return {
+      projectId: projectId || getEnv('FIREBASE_PROJECT_ID') || DEFAULT_PROJECT_ID,
+      clientEmail,
+      privateKey,
+    };
+  } catch {
+    return null;
   }
-  return null;
+}
+
+function resolveCredential(): ResolvedCredential {
+  const projectId = getEnv('FIREBASE_PROJECT_ID') || DEFAULT_PROJECT_ID;
+  const databaseId =
+    getEnv('FIREBASE_FIRESTORE_DATABASE_ID') ||
+    getEnv('FIREBASE_DATABASE_ID') ||
+    FIREBASE_DATABASE_ID;
+
+  const jsonEnv = getEnv('FIREBASE_SERVICE_ACCOUNT_JSON');
+  if (jsonEnv) {
+    const sa = parseServiceAccountJson(jsonEnv);
+    if (sa) {
+      return {
+        source: 'service-account-json',
+        projectId: sa.projectId || projectId,
+        databaseId,
+        serviceAccount: sa,
+        errorCode: null,
+      };
+    }
+    return {
+      source: 'missing',
+      projectId,
+      databaseId,
+      errorCode: 'INVALID_SERVICE_ACCOUNT_JSON',
+    };
+  }
+
+  const base64Env = getEnv('FIREBASE_SERVICE_ACCOUNT_BASE64');
+  if (base64Env) {
+    try {
+      const decoded = Buffer.from(base64Env, 'base64').toString('utf8');
+      const sa = parseServiceAccountJson(decoded);
+      if (sa) {
+        return {
+          source: 'service-account-base64',
+          projectId: sa.projectId || projectId,
+          databaseId,
+          serviceAccount: sa,
+          errorCode: null,
+        };
+      }
+    } catch {
+      // fall through
+    }
+    return {
+      source: 'missing',
+      projectId,
+      databaseId,
+      errorCode: 'INVALID_SERVICE_ACCOUNT_BASE64',
+    };
+  }
+
+  const legacySaEnv = getEnv('FIREBASE_SERVICE_ACCOUNT');
+  if (legacySaEnv) {
+    const directSa = parseServiceAccountJson(legacySaEnv);
+    if (directSa) {
+      return {
+        source: 'service-account',
+        projectId: directSa.projectId || projectId,
+        databaseId,
+        serviceAccount: directSa,
+        errorCode: null,
+      };
+    }
+    try {
+      const decoded = Buffer.from(legacySaEnv, 'base64').toString('utf8');
+      const b64Sa = parseServiceAccountJson(decoded);
+      if (b64Sa) {
+        return {
+          source: 'service-account',
+          projectId: b64Sa.projectId || projectId,
+          databaseId,
+          serviceAccount: b64Sa,
+          errorCode: null,
+        };
+      }
+    } catch {
+      // fall through
+    }
+    return {
+      source: 'missing',
+      projectId,
+      databaseId,
+      errorCode: 'INVALID_SERVICE_ACCOUNT',
+    };
+  }
+
+  const clientEmail = getEnv('FIREBASE_CLIENT_EMAIL');
+  const privateKeyRaw = process.env.FIREBASE_PRIVATE_KEY || '';
+  if (clientEmail || privateKeyRaw) {
+    const privateKey = privateKeyRaw.replace(/\\n/g, '\n').trim();
+    if (clientEmail && privateKey && privateKey.includes('BEGIN PRIVATE KEY')) {
+      return {
+        source: 'client-email-private-key',
+        projectId,
+        databaseId,
+        serviceAccount: {
+          projectId,
+          clientEmail,
+          privateKey,
+        },
+        errorCode: null,
+      };
+    }
+    return {
+      source: 'missing',
+      projectId,
+      databaseId,
+      errorCode: 'INCOMPLETE_CLIENT_EMAIL_OR_PRIVATE_KEY',
+    };
+  }
+
+  const isManagedGcp = Boolean(
+    getEnv('K_SERVICE') ||
+      getEnv('GOOGLE_CLOUD_PROJECT') ||
+      getEnv('GCP_PROJECT') ||
+      getEnv('GCLOUD_PROJECT') ||
+      getEnv('FIREBASE_USE_ADC') === '1'
+  );
+  if (isManagedGcp) {
+    return {
+      source: 'application-default',
+      projectId,
+      databaseId,
+      useAdc: true,
+      errorCode: null,
+    };
+  }
+
+  return {
+    source: 'missing',
+    projectId,
+    databaseId,
+    errorCode: 'MISSING_FIREBASE_ADMIN_CREDENTIALS',
+  };
+}
+
+let cachedServices: FirebaseAdminServices | null = null;
+let cachedSourceKey = '';
+
+export function getBackendHealthMeta(): BackendHealthMeta {
+  const resolved = resolveCredential();
+  return {
+    firebaseConfigured: resolved.source !== 'missing',
+    credentialSource: resolved.source,
+    projectId: resolved.projectId,
+    databaseId: resolved.databaseId,
+    configErrorCode: resolved.errorCode,
+  };
 }
 
 export function isFirebaseAdminConfigured(): boolean {
-  return Boolean(parseServiceAccount());
+  return resolveCredential().source !== 'missing';
+}
+
+export function getFirebaseAdminServices():
+  | { ok: true; services: FirebaseAdminServices }
+  | { ok: false; errorCode: string; messageBn: string } {
+  const resolved = resolveCredential();
+  if (resolved.source === 'missing') {
+    return {
+      ok: false,
+      errorCode: resolved.errorCode || 'MISSING_FIREBASE_ADMIN_CREDENTIALS',
+      messageBn:
+        'সার্ভারে Firebase Admin credentials কনফিগার করা নেই। Vercel Environment Variables সেট করে আবার ডিপ্লয় করুন।',
+    };
+  }
+
+  const sourceKey = `${resolved.source}|${resolved.projectId}|${resolved.databaseId}|${resolved.serviceAccount?.clientEmail || 'adc'}`;
+  if (cachedServices && cachedSourceKey === sourceKey) {
+    return { ok: true, services: cachedServices };
+  }
+
+  try {
+    const existing = getApps().find((a) => a.name === ADMIN_APP_NAME);
+    const app =
+      existing ||
+      initializeApp(
+        resolved.serviceAccount
+          ? {
+              credential: cert(resolved.serviceAccount),
+              projectId: resolved.projectId,
+            }
+          : {
+              credential: applicationDefault(),
+              projectId: resolved.projectId,
+            },
+        ADMIN_APP_NAME
+      );
+
+    const db = getFirestore(app, resolved.databaseId);
+    const auth = getAuth(app);
+
+    cachedServices = {
+      app,
+      db,
+      auth,
+      projectId: resolved.projectId,
+      databaseId: resolved.databaseId,
+      credentialSource: resolved.source,
+    };
+    cachedSourceKey = sourceKey;
+
+    return { ok: true, services: cachedServices };
+  } catch {
+    return {
+      ok: false,
+      errorCode: 'FIREBASE_ADMIN_INIT_FAILED',
+      messageBn:
+        'সার্ভারে Firebase Admin SDK চালু করা যায়নি। Environment Variables-এর ফরম্যাট পরীক্ষা করুন।',
+    };
+  }
 }
 
 export function getAdminDb(): Firestore {
-  if (cachedDb) return cachedDb;
-
-  const serviceAccount = parseServiceAccount();
-  if (!serviceAccount) {
+  const res = getFirebaseAdminServices();
+  if (!res.ok) {
     throw new Error('FIREBASE_SERVICE_ACCOUNT_MISSING');
   }
-
-  if (!cachedApp) {
-    const existing = getApps();
-    cachedApp = existing.length > 0
-      ? existing[0]
-      : initializeApp({
-          credential: cert(serviceAccount),
-          projectId: serviceAccount.project_id,
-        });
-  }
-
-  const dbId = (process.env.FIREBASE_DATABASE_ID || FIREBASE_DATABASE_ID).trim();
-  cachedDb = getFirestore(cachedApp, dbId);
-  return cachedDb;
+  return res.services.db;
 }
 
-function getSessionSecret(): string {
-  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
-    return process.env.SESSION_SECRET.trim();
+export function getAdminAuth(): Auth {
+  const res = getFirebaseAdminServices();
+  if (!res.ok) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_MISSING');
   }
-  const sa = parseServiceAccount();
-  if (sa?.private_key) {
-    return crypto
-      .createHash('sha256')
-      .update(`alam-khan-building-session:${sa.private_key}`)
-      .digest('hex');
+  return res.services.auth;
+}
+
+// Legacy token helpers kept for api/database.ts & api/auth/tenant-pin-login.ts compatibility.
+// Never derives an HMAC secret from Firebase private_key; requires explicit SESSION_SECRET.
+function getSessionSecret(): string {
+  const envSecret = (process.env.SESSION_SECRET || '').trim();
+  if (envSecret.length >= 16) {
+    return envSecret;
   }
   throw new Error('SESSION_SECRET_MISSING');
 }
@@ -150,7 +398,7 @@ export function verifyPinHash(pin: string, doc: PinDoc): boolean {
     computed = crypto.createHash('sha256').update(`${salt}:${cleanPin}`).digest('hex');
   }
 
-  return timingSafeCompare(computed, expectedHash);
+  return timingSafeCompare(computed, expectedHash.toLowerCase());
 }
 
 export function getLockRemainingSec(doc: PinDoc): number {
@@ -270,7 +518,7 @@ export async function fetchFullDatabaseFromFirestore(db: Firestore) {
     }
   });
 
-  const rooms = [];
+  const rooms: any[] = [];
   for (let i = 1; i <= 35; i++) {
     rooms.push(
       roomMap.get(i) || {

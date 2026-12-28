@@ -1,183 +1,364 @@
+import type { DocumentSnapshot } from 'firebase-admin/firestore';
+import { getFirebaseAdminServices } from '../_lib/firebaseAdmin.js';
 import {
-  computeNextFailureState,
-  getAdminDb,
-  getLockRemainingSec,
-  readJsonBody,
-  SharedAdminDoc,
-  signToken,
-  toEnDigits,
+  MAX_FAILED_ATTEMPTS,
+  LOCKOUT_MS,
+  checkRateLimit,
+  getClientIpHash,
+  getHeaderString,
+  isAllowedSameOrigin,
+  normalizeLabelOrId,
+  normalizePinInput,
+  parseIsoMs,
+  parseJsonBody,
+  recordFailedRateLimit,
+  remainingMinutesBn,
+  sendJson,
+  setSecurityHeaders,
   verifyPinHash,
-} from '../_lib/firebaseAdmin.js';
+  type ApiRequest,
+  type ApiResponse,
+} from '../_lib/pinSecurity.js';
 
-const SHARED_ADMIN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const SHARED_ADMINS_COLLECTION = 'sharedAdmins';
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
-export default async function handler(req: any, res: any) {
-  res.setHeader('Cache-Control', 'no-store');
+function buildSharedAdminUid(viewerId: string): string {
+  const clean = viewerId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 100);
+  return `shared-admin:${clean}`;
+}
 
-  if (req.method !== 'POST') {
-    return res.status(405).json({ success: false, error: 'Method not allowed' });
-  }
+function isPermissionOrAuthError(err: unknown): boolean {
+  const e = err as { code?: string | number; message?: string } | null;
+  const code = String(e?.code ?? '').toLowerCase();
+  const msg = String(e?.message ?? '').toLowerCase();
+  return (
+    code === '7' ||
+    code === '16' ||
+    code.includes('permission-denied') ||
+    code.includes('unauthenticated') ||
+    code.includes('insufficient-permission') ||
+    code.includes('invalid-credential') ||
+    msg.includes('permission_denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('default credentials') ||
+    msg.includes('signblob') ||
+    msg.includes('iam.serviceaccounts')
+  );
+}
 
-  const body = readJsonBody(req);
-  const cleanPin = toEnDigits(body.pin).trim();
-  const labelOrId = String(body.labelOrId || '').trim().toLowerCase();
+export default async function handler(req: ApiRequest, res: ApiResponse): Promise<void> {
+  setSecurityHeaders(res);
 
-  if (cleanPin.length < 4) {
-    return res.status(400).json({
+  const method = (req.method || '').toUpperCase();
+  if (method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    sendJson(res, 405, {
       success: false,
-      error: 'কমপক্ষে ৪ সংখ্যার ভিউয়ার পিন দিন।',
+      error: 'শুধুমাত্র POST অনুরোধ গ্রহণযোগ্য।',
     });
+    return;
   }
+
+  if (!isAllowedSameOrigin(req)) {
+    sendJson(res, 403, {
+      success: false,
+      error: 'অননুমোদিত উৎস থেকে অনুরোধ প্রত্যাখ্যান করা হয়েছে।',
+    });
+    return;
+  }
+
+  const contentType = getHeaderString(req, 'content-type').toLowerCase();
+  if (contentType && !contentType.includes('application/json')) {
+    sendJson(res, 415, {
+      success: false,
+      error: 'অনুরোধের Content-Type অবশ্যই application/json হতে হবে।',
+    });
+    return;
+  }
+
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) {
+    sendJson(res, parsed.status, { success: false, error: parsed.error });
+    return;
+  }
+
+  const cleanPin = normalizePinInput(parsed.data.pin);
+  if (!cleanPin) {
+    sendJson(res, 400, {
+      success: false,
+      error: 'কমপক্ষে ৪ সংখ্যার সঠিক ভিউয়ার পিন দিন।',
+    });
+    return;
+  }
+
+  const labelOrId = normalizeLabelOrId(parsed.data.labelOrId);
+
+  const adminInit = getFirebaseAdminServices();
+  if (!adminInit.ok) {
+    sendJson(res, 503, {
+      success: false,
+      error: adminInit.messageBn,
+      code: adminInit.errorCode,
+    });
+    return;
+  }
+
+  const { db, auth } = adminInit.services;
+  const nowMs = Date.now();
+  const ipHash = getClientIpHash(req);
+  const ipLimitDocId = `ip-${ipHash}`;
 
   try {
-    const db = getAdminDb();
-    const snap = await db.collection('sharedAdmins').get();
-
-    if (snap.empty) {
-      return res.status(401).json({
+    const ipLimit = await checkRateLimit(db, ipLimitDocId, nowMs);
+    if (ipLimit.blocked) {
+      const waitMin = remainingMinutesBn(ipLimit.retryAfterMs);
+      res.setHeader('Retry-After', String(Math.ceil(ipLimit.retryAfterMs / 1000)));
+      sendJson(res, 429, {
         success: false,
-        error: 'এখনো কোনো শেয়ার অ্যাডমিন পিন তৈরি করা হয়নি। মূল এডমিন (হৃদয়) প্যানেল থেকে তৈরি করুন।',
+        error: `একাধিক ভুল পিনের কারণে লগইন সাময়িকভাবে বন্ধ আছে। ${waitMin} মিনিট পর আবার চেষ্টা করুন।`,
       });
+      return;
     }
 
-    const allDocs: SharedAdminDoc[] = snap.docs.map((d) => ({
-      ...(d.data() as SharedAdminDoc),
-      id: d.id,
-    }));
+    const snap = await db.collection(SHARED_ADMINS_COLLECTION).limit(100).get();
+    const docs = snap.docs;
 
-    // If user typed a name/label or ID, prefer matching that record first
-    let candidates = labelOrId
-      ? allDocs.filter(
-          (v) =>
-            v.id.toLowerCase() === labelOrId ||
-            String(v.label || '').trim().toLowerCase() === labelOrId
-        )
-      : allDocs;
+    let candidateDocs: DocumentSnapshot[] = [];
+    let matchedSpecificDoc: DocumentSnapshot | null = null;
 
-    // Fallback to all approved records if optional name had a minor typo
-    if (candidates.length === 0) {
-      candidates = allDocs;
-    }
+    if (labelOrId) {
+      const targetLower = labelOrId.toLowerCase();
+      matchedSpecificDoc =
+        docs.find((d) => d.id === labelOrId) ||
+        docs.find((d) => {
+          const data = d.data();
+          const lbl = typeof data?.label === 'string' ? data.label.trim().toLowerCase() : '';
+          return lbl === targetLower;
+        }) ||
+        null;
 
-    const approvedCandidates = candidates.filter((v) => v.status === 'approved');
-    if (approvedCandidates.length === 0) {
-      const hasPending = candidates.some((v) => v.status === 'pending');
-      const hasSuspended = candidates.some((v) => v.status === 'suspended');
-      if (hasPending) {
-        return res.status(403).json({
-          success: false,
-          error: 'এই শেয়ার অ্যাডমিন অ্যাকাউন্টটি এখনো মূল এডমিনের অনুমোদনের অপেক্ষায় আছে।',
-        });
-      }
-      if (hasSuspended) {
-        return res.status(403).json({
-          success: false,
-          error: 'এই শেয়ার অ্যাডমিন অ্যাকাউন্টটি সাময়িকভাবে স্থগিত করা হয়েছে।',
-        });
-      }
-      return res.status(401).json({
-        success: false,
-        error: 'ভুল বা বাতিলকৃত ভিউয়ার পিন কোড।',
-      });
-    }
-
-    let matched: SharedAdminDoc | null = null;
-    for (const candidate of approvedCandidates) {
-      const lockSec = getLockRemainingSec(candidate);
-      if (lockSec > 0) {
-        if (approvedCandidates.length === 1) {
-          return res.status(429).json({
+      if (matchedSpecificDoc) {
+        const data = matchedSpecificDoc.data() || {};
+        if (data.status !== 'approved') {
+          await recordFailedRateLimit(db, ipLimitDocId, nowMs);
+          sendJson(res, 403, {
             success: false,
-            error: `অনেকবার ভুল পিন দেওয়া হয়েছে। অনুগ্রহ করে ${Math.ceil(lockSec / 60)} মিনিট পর আবার চেষ্টা করুন।`,
+            error:
+              'এই শেয়ার অ্যাডমিন অ্যাকাউন্টটি এখনও মূল অ্যাডমিনের অনুমোদনের অপেক্ষায় আছে অথবা স্থগিত/বাতিল করা হয়েছে।',
           });
+          return;
         }
-        continue;
-      }
 
-      if (verifyPinHash(cleanPin, candidate)) {
-        matched = candidate;
+        const lockedUntilMs = parseIsoMs(data.lockedUntil);
+        if (lockedUntilMs > nowMs) {
+          const retryMs = lockedUntilMs - nowMs;
+          res.setHeader('Retry-After', String(Math.ceil(retryMs / 1000)));
+          sendJson(res, 429, {
+            success: false,
+            error: `বারবার ভুল পিন দেওয়ার কারণে এই ভিউয়ার অ্যাকাউন্ট সাময়িকভাবে লক করা হয়েছে। ${remainingMinutesBn(retryMs)} মিনিট পর আবার চেষ্টা করুন।`,
+          });
+          return;
+        }
+
+        candidateDocs = [matchedSpecificDoc];
+      } else {
+        candidateDocs = [];
+      }
+    } else {
+      candidateDocs = docs.filter((d) => {
+        const data = d.data() || {};
+        if (data.status !== 'approved') return false;
+        const lockedUntilMs = parseIsoMs(data.lockedUntil);
+        return lockedUntilMs <= nowMs;
+      });
+    }
+
+    let matchedDoc: DocumentSnapshot | null = null;
+    for (const d of candidateDocs) {
+      const data = d.data();
+      if (!data) continue;
+      if (verifyPinHash(cleanPin, data.pinSalt, data.pinHash, data.algorithm)) {
+        matchedDoc = d;
         break;
       }
     }
 
-    if (!matched) {
-      // Increment failure counter only when narrowed to a single candidate
-      if (approvedCandidates.length === 1) {
-        const target = approvedCandidates[0];
-        const nextState = computeNextFailureState(target.failedAttempts || 0);
-        await db
-          .collection('sharedAdmins')
-          .doc(target.id)
-          .set(
-            {
-              failedAttempts: nextState.failedAttempts,
-              lockedUntil: nextState.lockedUntil,
-              updatedAt: new Date().toISOString(),
-            },
-            { merge: true }
-          )
-          .catch(() => {});
+    const ipLimitRef = db.collection('authRateLimits').doc(ipLimitDocId);
 
-        if (nextState.locked) {
-          return res.status(429).json({
-            success: false,
-            error: 'পরপর ৫ বার ভুল পিন দেওয়ার কারণে ১৫ মিনিটের জন্য লক করা হয়েছে।',
-          });
+    if (!matchedDoc) {
+      const failOutcome = await db.runTransaction(async (tx) => {
+        const ipSnap = await tx.get(ipLimitRef);
+        const viewerSnap = matchedSpecificDoc ? await tx.get(matchedSpecificDoc.ref) : null;
+
+        const ipData = ipSnap.exists ? ipSnap.data() || {} : {};
+        const prevIpLockMs = parseIsoMs(ipData.lockedUntil);
+        const ipReset = prevIpLockMs > 0 && prevIpLockMs <= nowMs;
+        const prevIpAttempts =
+          !ipReset && typeof ipData.failedAttempts === 'number' && Number.isFinite(ipData.failedAttempts)
+            ? Math.max(0, Math.floor(ipData.failedAttempts))
+            : 0;
+        const nextIpAttempts = prevIpAttempts + 1;
+        const ipAlreadyLocked = prevIpLockMs > nowMs;
+        const ipNowLocked = ipAlreadyLocked || nextIpAttempts >= MAX_FAILED_ATTEMPTS;
+        const ipLockedUntilIso = ipAlreadyLocked
+          ? String(ipData.lockedUntil)
+          : ipNowLocked
+            ? new Date(nowMs + LOCKOUT_MS).toISOString()
+            : null;
+        const ipRetryMs = ipAlreadyLocked ? prevIpLockMs - nowMs : ipNowLocked ? LOCKOUT_MS : 0;
+
+        tx.set(ipLimitRef, {
+          failedAttempts: nextIpAttempts,
+          lockedUntil: ipLockedUntilIso,
+          updatedAt: new Date(nowMs).toISOString(),
+        });
+
+        let viewerLocked = false;
+        let viewerRetryMs = 0;
+        if (viewerSnap && viewerSnap.exists) {
+          const vData = viewerSnap.data() || {};
+          if (vData.status === 'approved') {
+            const prevVLockMs = parseIsoMs(vData.lockedUntil);
+            const vReset = prevVLockMs > 0 && prevVLockMs <= nowMs;
+            const prevVAttempts =
+              !vReset && typeof vData.failedAttempts === 'number' && Number.isFinite(vData.failedAttempts)
+                ? Math.max(0, Math.floor(vData.failedAttempts))
+                : 0;
+            const nextVAttempts = Math.min(1000, prevVAttempts + 1);
+            const vAlreadyLocked = prevVLockMs > nowMs;
+            viewerLocked = vAlreadyLocked || nextVAttempts >= MAX_FAILED_ATTEMPTS;
+            viewerRetryMs = vAlreadyLocked ? prevVLockMs - nowMs : viewerLocked ? LOCKOUT_MS : 0;
+            const vLockedUntilIso = vAlreadyLocked
+              ? String(vData.lockedUntil)
+              : viewerLocked
+                ? new Date(nowMs + LOCKOUT_MS).toISOString()
+                : null;
+            tx.update(matchedSpecificDoc!.ref, {
+              failedAttempts: nextVAttempts,
+              lockedUntil: vLockedUntilIso,
+              updatedAt: new Date(nowMs).toISOString(),
+            });
+          }
         }
+
+        return {
+          locked: ipNowLocked || viewerLocked,
+          retryAfterMs: Math.max(ipRetryMs, viewerRetryMs),
+          remainingAttempts: Math.max(0, MAX_FAILED_ATTEMPTS - nextIpAttempts),
+        };
+      });
+
+      if (failOutcome.locked) {
+        const waitMin = remainingMinutesBn(failOutcome.retryAfterMs);
+        res.setHeader('Retry-After', String(Math.ceil(failOutcome.retryAfterMs / 1000)));
+        sendJson(res, 429, {
+          success: false,
+          error: `বারবার ভুল পিন দেওয়ার কারণে লগইন সাময়িকভাবে বন্ধ করা হয়েছে। ${waitMin} মিনিট পর আবার চেষ্টা করুন।`,
+        });
+        return;
       }
 
-      return res.status(401).json({
+      sendJson(res, 401, {
         success: false,
-        error: 'ভুল ভিউয়ার পিন কোড! সঠিক পিন দিয়ে আবার চেষ্টা করুন।',
+        error: `ভুল বা অননুমোদিত ভিউয়ার পিন। আরও ${failOutcome.remainingAttempts} বার চেষ্টা করা যাবে।`,
       });
+      return;
     }
 
-    const nowIso = new Date().toISOString();
-    await db
-      .collection('sharedAdmins')
-      .doc(matched.id)
-      .set(
-        {
-          failedAttempts: 0,
-          lockedUntil: null,
-          lastLoginAt: nowIso,
-          updatedAt: nowIso,
-        },
-        { merge: true }
-      )
-      .catch(() => {});
+    const viewerId = matchedDoc.id;
+    if (!SAFE_ID_RE.test(viewerId)) {
+      sendJson(res, 500, {
+        success: false,
+        error: 'ভিউয়ার অ্যাকাউন্টের আইডি সঠিক ফরম্যাটে নেই। মূল অ্যাডমিনের সাথে যোগাযোগ করুন।',
+      });
+      return;
+    }
 
-    const sharedAdminToken = signToken(
-      {
-        role: 'shared_admin',
-        viewerId: matched.id,
-        label: matched.label,
-      },
-      SHARED_ADMIN_TTL_MS
-    );
+    const viewerData = matchedDoc.data() || {};
+    const safeLabel =
+      typeof viewerData.label === 'string' && viewerData.label.trim()
+        ? viewerData.label.trim().slice(0, 80)
+        : 'শেয়ার অ্যাডমিন (শুধু দর্শন)';
 
-    return res.status(200).json({
-      success: true,
+    const gate = await db.runTransaction(async (tx) => {
+      const [ipSnap, fresh] = await Promise.all([tx.get(ipLimitRef), tx.get(matchedDoc!.ref)]);
+
+      const ipData = ipSnap.exists ? ipSnap.data() || {} : {};
+      const ipLockedMs = parseIsoMs(ipData.lockedUntil);
+      if (ipLockedMs > nowMs) {
+        return { allowed: false as const, status: 429 as const, retryAfterMs: ipLockedMs - nowMs };
+      }
+
+      if (!fresh.exists) {
+        return { allowed: false as const, status: 403 as const, retryAfterMs: 0 };
+      }
+      const data = fresh.data() || {};
+      if (data.status !== 'approved') {
+        return { allowed: false as const, status: 403 as const, retryAfterMs: 0 };
+      }
+      const viewerLockedMs = parseIsoMs(data.lockedUntil);
+      if (viewerLockedMs > nowMs) {
+        return { allowed: false as const, status: 429 as const, retryAfterMs: viewerLockedMs - nowMs };
+      }
+
+      tx.update(matchedDoc!.ref, {
+        failedAttempts: 0,
+        lockedUntil: null,
+        lastLoginAt: new Date(nowMs).toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
+      });
+      if (ipSnap.exists) {
+        tx.delete(ipLimitRef);
+      }
+      return { allowed: true as const, status: 200 as const, retryAfterMs: 0 };
+    });
+
+    if (!gate.allowed) {
+      if (gate.status === 429) {
+        const waitMin = remainingMinutesBn(gate.retryAfterMs);
+        res.setHeader('Retry-After', String(Math.ceil(gate.retryAfterMs / 1000)));
+        sendJson(res, 429, {
+          success: false,
+          error: `একাধিক ভুল পিনের কারণে লগইন সাময়িকভাবে বন্ধ আছে। ${waitMin} মিনিট পর আবার চেষ্টা করুন।`,
+        });
+        return;
+      }
+      sendJson(res, 403, {
+        success: false,
+        error: 'এই ভিউয়ার অ্যাকাউন্টটির অনুমোদন বাতিল বা স্থগিত করা হয়েছে।',
+      });
+      return;
+    }
+
+    const customUid = buildSharedAdminUid(viewerId);
+    const customToken = await auth.createCustomToken(customUid, {
       role: 'shared_admin',
+      viewerId,
       readOnly: true,
-      sharedAdminToken,
+    });
+
+    sendJson(res, 200, {
+      success: true,
+      customToken,
       viewer: {
-        id: matched.id,
-        label: matched.label,
-        note: matched.note || '',
-        status: matched.status,
+        id: viewerId,
+        label: safeLabel,
+        readOnly: true,
       },
     });
-  } catch (err: any) {
-    if (err?.message === 'FIREBASE_SERVICE_ACCOUNT_MISSING') {
-      return res.status(503).json({
+  } catch (err) {
+    if (isPermissionOrAuthError(err)) {
+      sendJson(res, 503, {
         success: false,
         error:
-          'Vercel-এ FIREBASE_SERVICE_ACCOUNT সেট করা নেই। Vercel Settings → Environment Variables-এ Firebase Service Account JSON যোগ করে Redeploy করুন।',
+          'সার্ভার থেকে Firebase ডেটাবেজ বা Auth ব্যবহারের অনুমতি নেই। Service Account IAM রোল পরীক্ষা করুন।',
+        code: 'FIREBASE_PERMISSION_DENIED',
       });
+      return;
     }
-    console.error('shared-admin-login error:', err);
-    return res.status(500).json({
+
+    sendJson(res, 500, {
       success: false,
       error: 'সার্ভারে পিন যাচাইয়ের সময় সমস্যা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।',
     });

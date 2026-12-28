@@ -1,11 +1,30 @@
 node_modules/
 build/
 dist/
+dev-dist/
 coverage/
+.vercel/
 .DS_Store
 *.log
-.env*
-!.env.example
 
 # Local/private data - never commit (PINs, session secrets, tenant info)
 data/
+data/security.json
+data/database.json
+
+# Environment variables & secrets
+.env
+.env*
+!.env.example
+
+# Firebase Service Account credentials & private keys
+*service-account*.json
+*serviceAccount*.json
+firebase-adminsdk*.json
+*-firebase-adminsdk-*.json
+google-credentials*.json
+credentials*.json
+*.pem
+*.key
+*.p12
+
