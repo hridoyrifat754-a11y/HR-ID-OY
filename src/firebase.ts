@@ -139,7 +139,65 @@ export interface AuthDiagnosticInfo extends SafeAuthEnvInfo {
   code: string;
   message: string;
   method?: 'popup' | 'redirect' | 'tenant-popup' | 'tenant-redirect';
+  returnedEmail?: string | null;
+  returnedProviderEmail?: string | null;
+  returnedProviderId?: string | null;
+  returnedEmailVerified?: boolean | null;
   timestamp: string;
+}
+
+export function getNormalizedAuthEmail(
+  user:
+    | {
+        email?: string | null;
+        providerData?: ReadonlyArray<{ providerId?: string | null; email?: string | null }>;
+      }
+    | null
+    | undefined
+): string {
+  if (!user) return '';
+  const direct = (user.email || '').trim().toLowerCase();
+  if (direct) return direct;
+  const firstProvider = (user.providerData?.[0]?.email || '').trim().toLowerCase();
+  if (firstProvider) return firstProvider;
+  const googleProviderEntry = (
+    user.providerData?.find((p) => p?.providerId === 'google.com')?.email || ''
+  )
+    .trim()
+    .toLowerCase();
+  return googleProviderEntry;
+}
+
+export function getAuthUserDiagnosticMeta(
+  user:
+    | {
+        email?: string | null;
+        emailVerified?: boolean | null;
+        providerData?: ReadonlyArray<{ providerId?: string | null; email?: string | null }>;
+      }
+    | null
+    | undefined
+): Pick<
+  AuthDiagnosticInfo,
+  'returnedEmail' | 'returnedProviderEmail' | 'returnedProviderId' | 'returnedEmailVerified'
+> {
+  if (!user) {
+    return {
+      returnedEmail: null,
+      returnedProviderEmail: null,
+      returnedProviderId: null,
+      returnedEmailVerified: null,
+    };
+  }
+  const providerIds = (user.providerData || [])
+    .map((p) => p?.providerId)
+    .filter((id): id is string => Boolean(id));
+  return {
+    returnedEmail: user.email ?? null,
+    returnedProviderEmail: user.providerData?.[0]?.email ?? null,
+    returnedProviderId: providerIds.length > 0 ? providerIds.join(', ') : null,
+    returnedEmailVerified: typeof user.emailVerified === 'boolean' ? user.emailVerified : null,
+  };
 }
 
 export function detectInAppBrowser(): boolean {

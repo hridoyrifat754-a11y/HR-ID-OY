@@ -775,6 +775,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 font-mono text-[10px] bg-white border border-slate-200 rounded-lg p-2">
                     <div>কোড: <span className="font-bold text-rose-700">{authDiagnostic.code}</span></div>
                     <div>পদ্ধতি: <span className="font-semibold">{authDiagnostic.method || 'popup'}</span></div>
+                    {authDiagnostic.returnedEmail !== undefined && (
+                      <div className="truncate">
+                        Email: <span className="font-bold text-slate-900">{authDiagnostic.returnedEmail || 'null (খালি)'}</span>
+                      </div>
+                    )}
+                    {authDiagnostic.returnedProviderId !== undefined && (
+                      <div className="truncate">
+                        Provider ID: <span className="font-bold text-slate-900">{authDiagnostic.returnedProviderId || 'null (খালি)'}</span>
+                      </div>
+                    )}
+                    {authDiagnostic.returnedProviderEmail !== undefined && (
+                      <div className="truncate">
+                        Provider Email: <span className="font-semibold text-slate-900">{authDiagnostic.returnedProviderEmail || 'null (খালি)'}</span>
+                      </div>
+                    )}
+                    {typeof authDiagnostic.returnedEmailVerified === 'boolean' && (
+                      <div>
+                        Verified: <span className={authDiagnostic.returnedEmailVerified ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>{authDiagnostic.returnedEmailVerified ? 'true' : 'false'}</span>
+                      </div>
+                    )}
                     <div className="truncate">Origin: <span className="font-semibold">{authDiagnostic.origin || '-'}</span></div>
                     <div className="truncate">Auth Domain: <span className="font-semibold">{authDiagnostic.authDomain || '-'}</span></div>
                     <div>App Check Key: <span className={authDiagnostic.hasAppCheckSiteKey ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'}>{authDiagnostic.hasAppCheckSiteKey ? 'সেট করা আছে' : 'সেট করা নেই'}</span></div>

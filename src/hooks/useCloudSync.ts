@@ -16,6 +16,8 @@ import {
   ADMIN_GOOGLE_EMAIL,
   AuthDiagnosticInfo,
   getSafeAuthDiagnostics,
+  getNormalizedAuthEmail,
+  getAuthUserDiagnosticMeta,
   testFirestoreConnection,
   mapFirebaseAuthErrorBn,
 } from '../firebase';
@@ -314,11 +316,18 @@ export function useCloudSync(
     (
       code: string,
       message: string,
-      method?: AuthDiagnosticInfo['method']
+      method?: AuthDiagnosticInfo['method'],
+      userMeta?: Partial<
+        Pick<
+          AuthDiagnosticInfo,
+          'returnedEmail' | 'returnedProviderEmail' | 'returnedProviderId' | 'returnedEmailVerified'
+        >
+      >
     ) => {
       const env = getSafeAuthDiagnostics();
       setAuthDiagnostic({
         ...env,
+        ...(userMeta || {}),
         code,
         message,
         method,
@@ -484,7 +493,7 @@ export function useCloudSync(
         setIsFirebaseSharedAdmin(false);
         setIsFirebaseTenantPin(false);
         setIsFirebaseAdmin(
-          (user.email || '').trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase() &&
+          getNormalizedAuthEmail(user) === ADMIN_GOOGLE_EMAIL.trim().toLowerCase() &&
             Boolean(user.emailVerified || user.providerData?.some((p) => p.providerId === 'google.com'))
         );
       } finally {
@@ -537,11 +546,16 @@ export function useCloudSync(
             if (raw) pendingReq = JSON.parse(raw);
           } catch {}
 
-          const userEmail = (user.email || '').trim().toLowerCase();
-          if (userEmail === ADMIN_GOOGLE_EMAIL.toLowerCase()) {
+          const userEmail = getNormalizedAuthEmail(user);
+          if (userEmail === ADMIN_GOOGLE_EMAIL.trim().toLowerCase()) {
             const msg =
               'এটি এডমিনের Google অ্যাকাউন্ট। ভাড়াটিয়া হিসেবে প্রবেশ করতে আপনার ব্যক্তিগত Google অ্যাকাউন্ট নির্বাচন করুন।';
-            recordAuthDiagnostic('admin-account-on-tenant', msg, 'tenant-redirect');
+            recordAuthDiagnostic(
+              'admin-account-on-tenant',
+              msg,
+              'tenant-redirect',
+              getAuthUserDiagnosticMeta(user)
+            );
             return;
           }
 
@@ -577,11 +591,23 @@ export function useCloudSync(
         const isValidAdmin = await verifyAdminAccount(user);
         if (!active) return;
         if (!isValidAdmin) {
+          const userMeta = getAuthUserDiagnosticMeta(user);
+          const normalizedEmail = getNormalizedAuthEmail(user);
+          const emailMatches = normalizedEmail === ADMIN_GOOGLE_EMAIL.trim().toLowerCase();
           await signOut(auth);
           setFirebaseUser(null);
           setIsFirebaseAdmin(false);
-          const msg = `শুধুমাত্র কর্তৃপক্ষের অনুমোদিত Google অ্যাকাউন্ট (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন ক্লাউড সংযোগ করা যাবে।`;
-          recordAuthDiagnostic('unauthorized-admin-email', msg, 'redirect');
+          const diagCode = !emailMatches
+            ? 'unauthorized-admin-email'
+            : !user.emailVerified
+            ? 'admin-email-unverified'
+            : 'admin-profile-verify-failed';
+          const msg = !emailMatches
+            ? `শুধুমাত্র কর্তৃপক্ষের অনুমোদিত Google অ্যাকাউন্ট (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন ক্লাউড সংযোগ করা যাবে।`
+            : !user.emailVerified
+            ? 'আপনার Google ইমেইলটি Firebase-এ verified নয়। অনুগ্রহ করে Google অ্যাকাউন্ট পুনরায় যাচাই করে চেষ্টা করুন।'
+            : 'সঠিক এডমিন ইমেইল পাওয়া গেলেও Firestore এডমিন রেকর্ড যাচাই করা যায়নি। ইন্টারনেট সংযোগ বা Firestore Rules পরীক্ষা করে আবার চেষ্টা করুন।';
+          recordAuthDiagnostic(diagCode, msg, 'redirect', userMeta);
           return;
         }
         setFirebaseUser(user);
@@ -1029,6 +1055,46 @@ export function useCloudSync(
     };
   }, [isFirebaseAdmin]);
 
+  // Clear any existing Custom Token session (Shared Admin / Tenant PIN) before starting Google OAuth
+  const clearCustomTokenSessionBeforeGoogleAuth = useCallback(async () => {
+    const current = auth.currentUser;
+    let shouldClear = isFirebaseSharedAdmin || isFirebaseTenantPin;
+    if (current && !shouldClear) {
+      const hasGoogleProvider = Boolean(
+        current.providerData?.some((p) => p?.providerId === 'google.com')
+      );
+      if (!hasGoogleProvider) {
+        shouldClear = true;
+      } else {
+        try {
+          const tok = await current.getIdTokenResult();
+          const claims = tok?.claims as Record<string, unknown> | undefined;
+          if (
+            claims?.role === 'shared_admin' ||
+            (claims?.role === 'tenant' && claims?.authType === 'pin')
+          ) {
+            shouldClear = true;
+          }
+        } catch {
+          // Ignore transient token inspection errors
+        }
+      }
+    }
+    if (shouldClear) {
+      setIsFirebaseSharedAdmin(false);
+      setIsFirebaseTenantPin(false);
+      setSharedAdminToken('');
+      setTenantToken('');
+      clearAuthOnlyKeys();
+      if (current) {
+        try {
+          await signOut(auth);
+        } catch {}
+        setFirebaseUser(null);
+      }
+    }
+  }, [isFirebaseSharedAdmin, isFirebaseTenantPin]);
+
   // Redirect-based Admin Google Connect (ideal fallback for Android Chrome / standalone PWA / popup blockers)
   const connectAdminGoogleRedirect = useCallback(async (bypassInFlightLock = false): Promise<{
     success: boolean;
@@ -1044,6 +1110,7 @@ export function useCloudSync(
     googleAuthInFlightRef.current = true;
     clearAuthDiagnostic();
     try {
+      await clearCustomTokenSessionBeforeGoogleAuth();
       try {
         sessionStorage.setItem(REDIRECT_INTENT_KEY, 'admin');
       } catch {}
@@ -1061,7 +1128,7 @@ export function useCloudSync(
         error: mapped.message,
       };
     }
-  }, [clearAuthDiagnostic, recordAuthDiagnostic]);
+  }, [clearAuthDiagnostic, clearCustomTokenSessionBeforeGoogleAuth, recordAuthDiagnostic]);
 
   // Connect Admin Firebase Google Account (One-time per device; persists across sessions)
   const connectAdminGoogle = useCallback(async (): Promise<{
@@ -1079,15 +1146,28 @@ export function useCloudSync(
     googleAuthInFlightRef.current = true;
     clearAuthDiagnostic();
     try {
+      await clearCustomTokenSessionBeforeGoogleAuth();
       const result = await signInWithPopup(auth, googleProvider);
       const user = result.user;
       const isValidAdmin = await verifyAdminAccount(user);
       if (!isValidAdmin) {
+        const userMeta = getAuthUserDiagnosticMeta(user);
+        const normalizedEmail = getNormalizedAuthEmail(user);
+        const emailMatches = normalizedEmail === ADMIN_GOOGLE_EMAIL.trim().toLowerCase();
         await signOut(auth);
         setFirebaseUser(null);
         setIsFirebaseAdmin(false);
-        const msg = `শুধুমাত্র কর্তৃপক্ষের অনুমোদিত Google অ্যাকাউন্ট (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন ক্লাউড সংযোগ করা যাবে।`;
-        recordAuthDiagnostic('unauthorized-admin-email', msg, 'popup');
+        const diagCode = !emailMatches
+          ? 'unauthorized-admin-email'
+          : !user.emailVerified
+          ? 'admin-email-unverified'
+          : 'admin-profile-verify-failed';
+        const msg = !emailMatches
+          ? `শুধুমাত্র কর্তৃপক্ষের অনুমোদিত Google অ্যাকাউন্ট (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন ক্লাউড সংযোগ করা যাবে।`
+          : !user.emailVerified
+          ? 'আপনার Google ইমেইলটি Firebase-এ verified নয়। অনুগ্রহ করে Google অ্যাকাউন্ট পুনরায় যাচাই করে চেষ্টা করুন।'
+          : 'সঠিক এডমিন ইমেইল পাওয়া গেলেও Firestore এডমিন রেকর্ড যাচাই করা যায়নি। ইন্টারনেট সংযোগ বা Firestore Rules পরীক্ষা করে আবার চেষ্টা করুন।';
+        recordAuthDiagnostic(diagCode, msg, 'popup', userMeta);
         return {
           success: false,
           error: msg,
@@ -1129,7 +1209,7 @@ export function useCloudSync(
     } finally {
       googleAuthInFlightRef.current = false;
     }
-  }, [clearAuthDiagnostic, connectAdminGoogleRedirect, recordAuthDiagnostic]);
+  }, [clearAuthDiagnostic, clearCustomTokenSessionBeforeGoogleAuth, connectAdminGoogleRedirect, recordAuthDiagnostic]);
 
   // First-run PIN setup (zero hardcoded PIN in code)
   const setupAdminPin = useCallback(
@@ -1432,9 +1512,10 @@ export function useCloudSync(
       // Primary Static Hosting & Multi-Phone Cloud Auth path
       if (navigator.onLine) {
         try {
+          await clearCustomTokenSessionBeforeGoogleAuth();
           let targetUser =
             auth.currentUser &&
-            (auth.currentUser.email || '').trim().toLowerCase() !== ADMIN_GOOGLE_EMAIL.toLowerCase()
+            getNormalizedAuthEmail(auth.currentUser) !== ADMIN_GOOGLE_EMAIL.trim().toLowerCase()
               ? auth.currentUser
               : null;
           if (!targetUser) {
@@ -1454,7 +1535,7 @@ export function useCloudSync(
           }
           if (
             targetUser &&
-            (targetUser.email || '').trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase()
+            getNormalizedAuthEmail(targetUser) === ADMIN_GOOGLE_EMAIL.trim().toLowerCase()
           ) {
             return {
               success: false,
@@ -1609,7 +1690,7 @@ export function useCloudSync(
           : 'ইন্টারনেট সংযোগ নেই। অনলাইন হয়ে ভাড়াটিয়া লগইন করুন।',
       };
     },
-    [recordAuthDiagnostic, saveSession]
+    [clearCustomTokenSessionBeforeGoogleAuth, recordAuthDiagnostic, saveSession]
   );
 
   // General User Login (local read-only guest session)

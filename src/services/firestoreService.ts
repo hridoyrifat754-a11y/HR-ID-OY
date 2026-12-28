@@ -24,6 +24,7 @@ import {
   FirestoreErrorInfo,
   handleFirestoreError,
   logFirestoreError,
+  getNormalizedAuthEmail,
 } from '../firebase';
 import {
   AppDatabase,
@@ -482,13 +483,13 @@ const adminVerifyInFlight = new Map<string, Promise<boolean>>();
 
 export async function verifyAdminAccount(user: User | null): Promise<boolean> {
   if (!user) return false;
-  const userEmail = (user.email || '').trim().toLowerCase();
+  const userEmail = getNormalizedAuthEmail(user);
   // Firestore Security Rules require the Firebase Auth email_verified claim.
   // A Google provider alone is not sufficient if Firebase marks the email unverified.
   if (!user.emailVerified) return false;
 
   // Strictly permit only the authorized Admin Google account
-  if (userEmail !== ADMIN_GOOGLE_EMAIL.toLowerCase()) {
+  if (userEmail !== ADMIN_GOOGLE_EMAIL.trim().toLowerCase()) {
     return false;
   }
 
@@ -537,7 +538,7 @@ export async function verifyAdminAccount(user: User | null): Promise<boolean> {
       const needsWrite =
         !existingData ||
         existingData.uid !== user.uid ||
-        String(existingData.email || '').toLowerCase() !== userEmail ||
+        String(existingData.email || '').trim().toLowerCase() !== userEmail ||
         existingData.role !== 'admin' ||
         existingData.name !== nextName ||
         !existingData.createdAt;
