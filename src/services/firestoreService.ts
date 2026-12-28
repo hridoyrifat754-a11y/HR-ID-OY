@@ -1874,6 +1874,109 @@ export function subscribeSharedAdminReadOnlyRealtime(
   return subscribeAdminFirestoreRealtime(onUpdate, undefined, onError);
 }
 
+export function subscribeTenantPinReadOnlyRealtime(
+  roomNo: number,
+  onUpdate: (partial: Partial<AppDatabase>) => void,
+  onError?: (errInfo: FirestoreErrorInfo) => void
+): Unsubscribe {
+  const unsubs: Unsubscribe[] = [];
+  const cleanRoomNo = safeInt(roomNo, 1, 35, 1);
+
+  const reportErr = (error: unknown, op: OperationType, path: string) => {
+    const info = logFirestoreError(error, op, path);
+    onError?.(info);
+  };
+
+  unsubs.push(
+    onSnapshot(
+      doc(db, 'buildings', BUILDING_DOC_ID),
+      (snap) => {
+        if (snap.exists()) {
+          const d = snap.data();
+          onUpdate({
+            settings: {
+              ...DEFAULT_SETTINGS,
+              buildingName: d.buildingName || DEFAULT_SETTINGS.buildingName,
+              buildingAddress: d.buildingAddress || DEFAULT_SETTINGS.buildingAddress,
+              landlordName: d.landlordName || 'হৃদয়',
+              landlordTitle:
+                d.landlordTitle && !String(d.landlordTitle).includes('পরিচালক')
+                  ? d.landlordTitle
+                  : 'কর্তৃপক্ষ',
+              landlordPhone: d.landlordPhone || DEFAULT_SETTINGS.landlordPhone,
+              bkashNumber: d.bkashNumber,
+              nagadNumber: d.nagadNumber,
+              defaultUnitRate: Number(d.defaultUnitRate ?? 12),
+              useBengaliDigits: Boolean(d.useBengaliDigits ?? true),
+            },
+          });
+        }
+      },
+      (error) => reportErr(error, OperationType.GET, `buildings/${BUILDING_DOC_ID}`)
+    )
+  );
+
+  unsubs.push(
+    onSnapshot(
+      doc(db, 'rooms', `room-${cleanRoomNo}`),
+      (snap) => {
+        if (snap.exists()) {
+          const ownRoom = snap.data() as Room;
+          const scopedRooms = getFresh35Rooms().map((base) =>
+            base.no === cleanRoomNo ? ownRoom : base
+          );
+          onUpdate({ rooms: scopedRooms });
+        }
+      },
+      (error) => reportErr(error, OperationType.GET, `rooms/room-${cleanRoomNo}`)
+    )
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'sharedMeters'), where('rooms', 'array-contains', cleanRoomNo)),
+      (snap) => {
+        onUpdate({ shared: snap.docs.map((d) => d.data() as JointMeterRecord) });
+      },
+      (error) => reportErr(error, OperationType.LIST, 'sharedMeters')
+    )
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'bills'), where('roomNo', '==', cleanRoomNo)),
+      (snap) => {
+        onUpdate({ bills: snap.docs.map((d) => d.data() as BillRecord) });
+      },
+      (error) => reportErr(error, OperationType.LIST, 'bills')
+    )
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'payments'), where('roomNo', '==', cleanRoomNo)),
+      (snap) => {
+        onUpdate({ payments: snap.docs.map((d) => d.data() as PaymentRecord) });
+      },
+      (error) => reportErr(error, OperationType.LIST, 'payments')
+    )
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'complaints'), where('roomNo', '==', cleanRoomNo)),
+      (snap) => {
+        onUpdate({ complaints: snap.docs.map((d) => d.data() as ComplaintRecord) });
+      },
+      (error) => reportErr(error, OperationType.LIST, 'complaints')
+    )
+  );
+
+  return () => {
+    unsubs.forEach((u) => u());
+  };
+}
+
 // Keep TypeScript happy about StoredTenantPinFirestore type documentation
 export type { StoredTenantPinFirestore };
 

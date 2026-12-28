@@ -49,6 +49,7 @@ import {
   subscribeAdminFirestoreRealtime,
   subscribeSharedAdminReadOnlyRealtime,
   subscribeTenantFirestoreRealtime,
+  subscribeTenantPinReadOnlyRealtime,
   syncFullDatabaseToFirestore,
   updateSharedAdminStatusInFirestore,
   updateTenantApprovalInFirestore,
@@ -259,6 +260,7 @@ export function useCloudSync(
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isFirebaseAdmin, setIsFirebaseAdmin] = useState<boolean>(false);
   const [isFirebaseSharedAdmin, setIsFirebaseSharedAdmin] = useState<boolean>(false);
+  const [isFirebaseTenantPin, setIsFirebaseTenantPin] = useState<boolean>(false);
   const [firebaseConnected, setFirebaseConnected] = useState<boolean>(false);
   const [cloudPinConfig, setCloudPinConfig] = useState<AdminPinConfigDoc | null | undefined>(() =>
     readLocalPinConfig() ?? undefined
@@ -337,6 +339,7 @@ export function useCloudSync(
   const migrationCallbackRef = useRef(onMigrationComplete);
   const migrationRanForUidRef = useRef<string | null>(null);
   const revokingSharedAdminRef = useRef<boolean>(false);
+  const revokingTenantPinRef = useRef<boolean>(false);
 
   useEffect(() => {
     realtimeCallbackRef.current = onRealtimeUpdate;
@@ -382,6 +385,7 @@ export function useCloudSync(
       if (!user) {
         setIsFirebaseAdmin(false);
         setIsFirebaseSharedAdmin(false);
+        setIsFirebaseTenantPin(false);
         setTenantCloudProfile(null);
         setCloudPinConfig(readLocalPinConfig() ?? null);
         setFirebaseAuthReady(true);
@@ -395,6 +399,7 @@ export function useCloudSync(
           const viewerId = claims.viewerId;
           setIsFirebaseAdmin(false);
           setIsFirebaseSharedAdmin(true);
+          setIsFirebaseTenantPin(false);
           setTenantCloudProfile(null);
           setCloudPinConfig(null);
           setSharedAdmins([]);
@@ -421,7 +426,46 @@ export function useCloudSync(
           return;
         }
 
+        if (
+          claims.role === 'tenant' &&
+          claims.authType === 'pin' &&
+          typeof claims.roomNo === 'number' &&
+          claims.roomNo >= 1 &&
+          claims.roomNo <= 35
+        ) {
+          const claimRoomNo = Math.floor(claims.roomNo);
+          setIsFirebaseAdmin(false);
+          setIsFirebaseSharedAdmin(false);
+          setIsFirebaseTenantPin(true);
+          setTenantCloudProfile(null);
+          setCloudPinConfig(null);
+          setSharedAdmins([]);
+          setTenantPinStatuses([]);
+          setIsOwner(false);
+          setAuthSession((prev) => {
+            if (prev.isLoggedIn && prev.role === 'tenant' && prev.roomNo === claimRoomNo) {
+              return prev.readOnly ? prev : { ...prev, readOnly: true };
+            }
+            const next: AuthSession = {
+              isLoggedIn: true,
+              role: 'tenant',
+              name: prev.name || `ভাড়াটিয়া (রুম ${claimRoomNo})`,
+              roomNo: claimRoomNo,
+              roomId: `room-${claimRoomNo}`,
+              floor: ROOM_FLOOR_MAP[claimRoomNo] || 2,
+              phone: prev.phone || '',
+              readOnly: true,
+            };
+            try {
+              localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+          return;
+        }
+
         setIsFirebaseSharedAdmin(false);
+        setIsFirebaseTenantPin(false);
         const adminOk = await verifyAdminAccount(user);
         setIsFirebaseAdmin(adminOk);
         if (adminOk) {
@@ -438,6 +482,7 @@ export function useCloudSync(
         }
       } catch {
         setIsFirebaseSharedAdmin(false);
+        setIsFirebaseTenantPin(false);
         setIsFirebaseAdmin(
           (user.email || '').trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase() &&
             Boolean(user.emailVerified || user.providerData?.some((p) => p.providerId === 'google.com'))
@@ -795,9 +840,59 @@ export function useCloudSync(
     return () => unsub();
   }, [firebaseAuthReady, firebaseUser, isFirebaseSharedAdmin, authSession.isLoggedIn, authSession.role, saveSession]);
 
+  // Real-time read-only Firestore listener for Room-PIN Tenant (Custom Token claim enforced by Firestore Rules)
+  useEffect(() => {
+    if (
+      !firebaseAuthReady ||
+      !firebaseUser ||
+      !isFirebaseTenantPin ||
+      !authSession.isLoggedIn ||
+      authSession.role !== 'tenant' ||
+      !authSession.roomNo
+    ) {
+      return;
+    }
+
+    const unsub = subscribeTenantPinReadOnlyRealtime(
+      authSession.roomNo,
+      (partial) => {
+        setFirebaseConnected(true);
+        setSyncError(null);
+        setLastUpdated(new Date().toISOString());
+        partialFirestoreRef.current?.(partial);
+      },
+      (errInfo) => {
+        const msg = errInfo?.error || '';
+        if (msg.includes('Quota exceeded')) {
+          setSyncError('Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।');
+        } else if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
+          setSyncError('এই রুমের পিনটি বাতিল বা নিষ্ক্রিয় করা হয়েছে।');
+          if (!revokingTenantPinRef.current) {
+            revokingTenantPinRef.current = true;
+            setIsFirebaseTenantPin(false);
+            setTenantToken('');
+            clearAuthOnlyKeys();
+            saveSession({
+              isLoggedIn: false,
+              role: 'guest',
+              name: 'অতিথি দর্শক',
+            });
+            signOut(auth)
+              .catch(() => {})
+              .finally(() => {
+                revokingTenantPinRef.current = false;
+              });
+          }
+        }
+      }
+    );
+
+    return () => unsub();
+  }, [firebaseAuthReady, firebaseUser, isFirebaseTenantPin, authSession.isLoggedIn, authSession.role, authSession.roomNo, saveSession]);
+
   // Real-time Firestore listener for Approved Tenant (+ live approval watcher while pending!)
   useEffect(() => {
-    if (!firebaseAuthReady || !firebaseUser || isFirebaseAdmin || isFirebaseSharedAdmin) return;
+    if (!firebaseAuthReady || !firebaseUser || isFirebaseAdmin || isFirebaseSharedAdmin || isFirebaseTenantPin) return;
 
     const profileUnsub = onSnapshot(
       doc(db, 'tenantUsers', firebaseUser.uid),
@@ -825,7 +920,7 @@ export function useCloudSync(
     );
 
     return () => profileUnsub();
-  }, [firebaseAuthReady, firebaseUser, isFirebaseAdmin, isFirebaseSharedAdmin, authSession.isLoggedIn, authSession.role, authSession.roomNo, saveSession]);
+  }, [firebaseAuthReady, firebaseUser, isFirebaseAdmin, isFirebaseSharedAdmin, isFirebaseTenantPin, authSession.isLoggedIn, authSession.role, authSession.roomNo, saveSession]);
 
   useEffect(() => {
     if (
@@ -833,6 +928,7 @@ export function useCloudSync(
       !firebaseUser ||
       isFirebaseAdmin ||
       isFirebaseSharedAdmin ||
+      isFirebaseTenantPin ||
       !authSession.isLoggedIn ||
       authSession.role !== 'tenant' ||
       !authSession.roomNo ||
@@ -866,6 +962,7 @@ export function useCloudSync(
     firebaseUser,
     isFirebaseAdmin,
     isFirebaseSharedAdmin,
+    isFirebaseTenantPin,
     authSession.isLoggedIn,
     authSession.role,
     authSession.roomNo,
@@ -1291,7 +1388,7 @@ export function useCloudSync(
   // Lock Admin PIN session while preserving Google Auth token in IndexedDB for instant PIN-only re-entry.
   // For read-only Shared Admin custom-token sessions, always sign out of Firebase Auth so access ends immediately.
   const logoutAdmin = useCallback(() => {
-    const wasSharedAdmin = isFirebaseSharedAdmin;
+    const wasCustomTokenSession = isFirebaseSharedAdmin || isFirebaseTenantPin;
     setAdminPin('');
     setAdminToken('');
     setSharedAdminToken('');
@@ -1300,6 +1397,7 @@ export function useCloudSync(
     setTenantPinStatuses([]);
     setIsOwner(false);
     setIsFirebaseSharedAdmin(false);
+    setIsFirebaseTenantPin(false);
     migrationRanForUidRef.current = null;
     clearAuthOnlyKeys();
     saveSession({
@@ -1307,10 +1405,10 @@ export function useCloudSync(
       role: 'guest',
       name: 'অতিথি দর্শক',
     });
-    if (wasSharedAdmin) {
+    if (wasCustomTokenSession) {
       signOut(auth).catch(() => {});
     }
-  }, [isFirebaseSharedAdmin, saveSession]);
+  }, [isFirebaseSharedAdmin, isFirebaseTenantPin, saveSession]);
 
   // Explicit full Google sign-out (optional button in modal)
   const disconnectCloudAccount = useCallback(async () => {
@@ -1596,7 +1694,7 @@ export function useCloudSync(
   );
 
   const logoutUser = useCallback(() => {
-    const wasSharedAdmin = isFirebaseSharedAdmin;
+    const wasCustomTokenSession = isFirebaseSharedAdmin || isFirebaseTenantPin;
     setAdminPin('');
     setAdminToken('');
     setSharedAdminToken('');
@@ -1605,16 +1703,17 @@ export function useCloudSync(
     setTenantPinStatuses([]);
     setIsOwner(false);
     setIsFirebaseSharedAdmin(false);
+    setIsFirebaseTenantPin(false);
     clearAuthOnlyKeys();
     saveSession({
       isLoggedIn: false,
       role: 'guest',
       name: 'অতিথি দর্শক',
     });
-    if (wasSharedAdmin) {
+    if (wasCustomTokenSession) {
       signOut(auth).catch(() => {});
     }
-  }, [isFirebaseSharedAdmin, saveSession]);
+  }, [isFirebaseSharedAdmin, isFirebaseTenantPin, saveSession]);
 
   // Refresh Main Admin access-management metadata (Shared Admins + Tenant PIN statuses)
   const refreshAccessManagementData = useCallback(async () => {
@@ -1799,14 +1898,6 @@ export function useCloudSync(
         return { success: false, error: 'কমপক্ষে ৪ সংখ্যার রুম পিন দিন।' };
       }
 
-      if (expressAvailableRef.current === false) {
-        return {
-          success: false,
-          error:
-            'এই স্ট্যাটিক হোস্টিংয়ে (Vercel) রুম পিন যাচাইয়ের নিরাপদ ব্যাকএন্ড API সংযুক্ত নেই। নিরাপত্তার কারণে ব্রাউজারে পিন যাচাই বন্ধ রাখা হয়েছে।',
-        };
-      }
-
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         return {
           success: false,
@@ -1821,25 +1912,46 @@ export function useCloudSync(
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ roomNo: num, pin: cleanPin }),
+            body: JSON.stringify({ roomNo: Math.floor(num), pin: cleanPin }),
           },
-          6000
+          10000
         );
         if (!isJsonResponse(res)) {
-          expressAvailableRef.current = false;
           return {
             success: false,
             error:
-              'এই হোস্টিংয়ে রুম পিন যাচাইয়ের নিরাপদ সার্ভার API চালু নেই। নিরাপত্তার কারণে লগইন অনুমোদিত হয়নি।',
+              'এই হোস্টিংয়ে রুম পিন যাচাইয়ের নিরাপদ সার্ভার API চালু নেই। নিরাপত্তার কারণে ব্রাউজারে পিন যাচাই বন্ধ রাখা হয়েছে।',
           };
         }
-        expressAvailableRef.current = true;
         const data = await res.json();
-        if (!res.ok || !data?.success || !data?.tenantToken) {
+        if (!res.ok || !data?.success) {
           return {
             success: false,
             error: data?.error || 'রুম নম্বর বা পিন সঠিক নয়।',
           };
+        }
+
+        const hasCustomToken = typeof data.customToken === 'string' && data.customToken.length > 0;
+        const hasExpressToken = typeof data.tenantToken === 'string' && data.tenantToken.length > 0;
+
+        if (!hasCustomToken && !hasExpressToken) {
+          return {
+            success: false,
+            error: 'সার্ভার থেকে নিরাপদ লগইন টোকেন পাওয়া যায়নি। আবার চেষ্টা করুন।',
+          };
+        }
+
+        if (hasCustomToken) {
+          try {
+            await signInWithCustomToken(auth, data.customToken);
+          } catch (authErr) {
+            return {
+              success: false,
+              error:
+                mapFirebaseAuthErrorBn(authErr)?.message ||
+                'নিরাপদ সেশন চালু করা যায়নি। Firebase Auth সেটিংস পরীক্ষা করুন।',
+            };
+          }
         }
 
         setAdminPin('');
@@ -1848,14 +1960,21 @@ export function useCloudSync(
         setSharedAdmins([]);
         setTenantPinStatuses([]);
         setIsOwner(false);
-        try {
-          localStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
-          localStorage.removeItem(SHARED_ADMIN_TOKEN_STORAGE_KEY);
-          localStorage.setItem(TENANT_TOKEN_STORAGE_KEY, data.tenantToken);
-        } catch {}
-        setTenantToken(data.tenantToken);
+        setIsFirebaseAdmin(false);
+        setIsFirebaseSharedAdmin(false);
+        setIsFirebaseTenantPin(hasCustomToken);
+        clearAuthOnlyKeys();
+        if (hasExpressToken && !hasCustomToken) {
+          expressAvailableRef.current = true;
+          try {
+            localStorage.setItem(TENANT_TOKEN_STORAGE_KEY, data.tenantToken);
+          } catch {}
+          setTenantToken(data.tenantToken);
+        } else {
+          setTenantToken('');
+        }
 
-        const userRoom = Number(data.user?.roomNo || num);
+        const userRoom = Number(data.user?.roomNo || Math.floor(num));
         saveSession({
           isLoggedIn: true,
           role: 'tenant',
