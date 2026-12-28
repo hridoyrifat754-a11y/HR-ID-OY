@@ -65,6 +65,8 @@ service cloud.firestore {
       return isSignedIn() &&
         'role' in request.auth.token &&
         request.auth.token.role == 'shared_admin' &&
+        'readOnly' in request.auth.token &&
+        request.auth.token.readOnly == true &&
         'viewerId' in request.auth.token &&
         request.auth.token.viewerId is string &&
         isValidId(request.auth.token.viewerId) &&
@@ -604,6 +606,11 @@ service cloud.firestore {
       allow create: if isValidRoomId(roomId) && isValidTenantPinDoc(incoming()) && isAdmin() && incoming().updatedByUid == request.auth.uid;
       allow update: if isValidRoomId(roomId) && isValidTenantPinDoc(incoming()) && isAdmin() && incoming().updatedByUid == request.auth.uid;
       allow delete: if isValidRoomId(roomId) && isAdmin();
+    }
+
+    // 15. Server-Only Auth Rate Limit & Lockout Counters (Admin SDK ONLY — zero client access)
+    match /authRateLimits/{limitId} {
+      allow read, write: if false;
     }
   }
 }

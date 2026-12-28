@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   onAuthStateChanged,
+  signInWithCustomToken,
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
@@ -46,6 +47,7 @@ import {
   saveSharedMeterToFirestore,
   saveTenantPinToFirestore,
   subscribeAdminFirestoreRealtime,
+  subscribeSharedAdminReadOnlyRealtime,
   subscribeTenantFirestoreRealtime,
   syncFullDatabaseToFirestore,
   updateSharedAdminStatusInFirestore,
@@ -256,6 +258,7 @@ export function useCloudSync(
   const [firebaseAuthReady, setFirebaseAuthReady] = useState<boolean>(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isFirebaseAdmin, setIsFirebaseAdmin] = useState<boolean>(false);
+  const [isFirebaseSharedAdmin, setIsFirebaseSharedAdmin] = useState<boolean>(false);
   const [firebaseConnected, setFirebaseConnected] = useState<boolean>(false);
   const [cloudPinConfig, setCloudPinConfig] = useState<AdminPinConfigDoc | null | undefined>(() =>
     readLocalPinConfig() ?? undefined
@@ -333,6 +336,7 @@ export function useCloudSync(
   const partialFirestoreRef = useRef(onPartialFirestoreUpdate);
   const migrationCallbackRef = useRef(onMigrationComplete);
   const migrationRanForUidRef = useRef<string | null>(null);
+  const revokingSharedAdminRef = useRef<boolean>(false);
 
   useEffect(() => {
     realtimeCallbackRef.current = onRealtimeUpdate;
@@ -377,6 +381,7 @@ export function useCloudSync(
       setFirebaseUser(user);
       if (!user) {
         setIsFirebaseAdmin(false);
+        setIsFirebaseSharedAdmin(false);
         setTenantCloudProfile(null);
         setCloudPinConfig(readLocalPinConfig() ?? null);
         setFirebaseAuthReady(true);
@@ -384,6 +389,39 @@ export function useCloudSync(
       }
 
       try {
+        const tokenResult = await user.getIdTokenResult().catch(() => null);
+        const claims = tokenResult?.claims || {};
+        if (claims.role === 'shared_admin' && typeof claims.viewerId === 'string') {
+          const viewerId = claims.viewerId;
+          setIsFirebaseAdmin(false);
+          setIsFirebaseSharedAdmin(true);
+          setTenantCloudProfile(null);
+          setCloudPinConfig(null);
+          setSharedAdmins([]);
+          setTenantPinStatuses([]);
+          setIsOwner(false);
+          setAuthSession((prev) => {
+            if (prev.isLoggedIn && prev.role === 'shared_admin' && prev.viewerId === viewerId) {
+              return prev.readOnly ? prev : { ...prev, readOnly: true };
+            }
+            const next: AuthSession = {
+              isLoggedIn: true,
+              role: 'shared_admin',
+              name: prev.viewerLabel || 'শেয়ার অ্যাডমিন (শুধু দর্শন)',
+              title: 'শুধু দর্শন',
+              viewerId,
+              viewerLabel: prev.viewerLabel,
+              readOnly: true,
+            };
+            try {
+              localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+          return;
+        }
+
+        setIsFirebaseSharedAdmin(false);
         const adminOk = await verifyAdminAccount(user);
         setIsFirebaseAdmin(adminOk);
         if (adminOk) {
@@ -399,6 +437,7 @@ export function useCloudSync(
           setTenantCloudProfile(profile);
         }
       } catch {
+        setIsFirebaseSharedAdmin(false);
         setIsFirebaseAdmin(
           (user.email || '').trim().toLowerCase() === ADMIN_GOOGLE_EMAIL.toLowerCase() &&
             Boolean(user.emailVerified || user.providerData?.some((p) => p.providerId === 'google.com'))
@@ -708,9 +747,57 @@ export function useCloudSync(
     runLegacyMigrationToFirestore,
   ]);
 
+  // Real-time read-only Firestore listener for Approved Shared Admin (Custom Token claim enforced by Firestore Rules)
+  useEffect(() => {
+    if (
+      !firebaseAuthReady ||
+      !firebaseUser ||
+      !isFirebaseSharedAdmin ||
+      !authSession.isLoggedIn ||
+      authSession.role !== 'shared_admin'
+    ) {
+      return;
+    }
+
+    const unsub = subscribeSharedAdminReadOnlyRealtime(
+      (partial) => {
+        setFirebaseConnected(true);
+        setSyncError(null);
+        setLastUpdated(new Date().toISOString());
+        partialFirestoreRef.current?.(partial);
+      },
+      (errInfo) => {
+        const msg = errInfo?.error || '';
+        if (msg.includes('Quota exceeded')) {
+          setSyncError('Firebase দৈনিক ফ্রি কোটা সীমা পূর্ণ হয়েছে।');
+        } else if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
+          setSyncError('এই শেয়ার অ্যাডমিন অ্যাকাউন্টটির অনুমোদন বাতিল বা স্থগিত করা হয়েছে।');
+          if (!revokingSharedAdminRef.current) {
+            revokingSharedAdminRef.current = true;
+            setIsFirebaseSharedAdmin(false);
+            setSharedAdminToken('');
+            clearAuthOnlyKeys();
+            saveSession({
+              isLoggedIn: false,
+              role: 'guest',
+              name: 'অতিথি দর্শক',
+            });
+            signOut(auth)
+              .catch(() => {})
+              .finally(() => {
+                revokingSharedAdminRef.current = false;
+              });
+          }
+        }
+      }
+    );
+
+    return () => unsub();
+  }, [firebaseAuthReady, firebaseUser, isFirebaseSharedAdmin, authSession.isLoggedIn, authSession.role, saveSession]);
+
   // Real-time Firestore listener for Approved Tenant (+ live approval watcher while pending!)
   useEffect(() => {
-    if (!firebaseAuthReady || !firebaseUser || isFirebaseAdmin) return;
+    if (!firebaseAuthReady || !firebaseUser || isFirebaseAdmin || isFirebaseSharedAdmin) return;
 
     const profileUnsub = onSnapshot(
       doc(db, 'tenantUsers', firebaseUser.uid),
@@ -738,13 +825,14 @@ export function useCloudSync(
     );
 
     return () => profileUnsub();
-  }, [firebaseAuthReady, firebaseUser, isFirebaseAdmin, authSession.isLoggedIn, authSession.role, authSession.roomNo, saveSession]);
+  }, [firebaseAuthReady, firebaseUser, isFirebaseAdmin, isFirebaseSharedAdmin, authSession.isLoggedIn, authSession.role, authSession.roomNo, saveSession]);
 
   useEffect(() => {
     if (
       !firebaseAuthReady ||
       !firebaseUser ||
       isFirebaseAdmin ||
+      isFirebaseSharedAdmin ||
       !authSession.isLoggedIn ||
       authSession.role !== 'tenant' ||
       !authSession.roomNo ||
@@ -777,6 +865,7 @@ export function useCloudSync(
     firebaseAuthReady,
     firebaseUser,
     isFirebaseAdmin,
+    isFirebaseSharedAdmin,
     authSession.isLoggedIn,
     authSession.role,
     authSession.roomNo,
@@ -1199,8 +1288,10 @@ export function useCloudSync(
     [cloudPinConfig, isFirebaseAdmin, saveSession]
   );
 
-  // Lock Admin PIN session while preserving Google Auth token in IndexedDB for instant PIN-only re-entry
+  // Lock Admin PIN session while preserving Google Auth token in IndexedDB for instant PIN-only re-entry.
+  // For read-only Shared Admin custom-token sessions, always sign out of Firebase Auth so access ends immediately.
   const logoutAdmin = useCallback(() => {
+    const wasSharedAdmin = isFirebaseSharedAdmin;
     setAdminPin('');
     setAdminToken('');
     setSharedAdminToken('');
@@ -1208,6 +1299,7 @@ export function useCloudSync(
     setSharedAdmins([]);
     setTenantPinStatuses([]);
     setIsOwner(false);
+    setIsFirebaseSharedAdmin(false);
     migrationRanForUidRef.current = null;
     clearAuthOnlyKeys();
     saveSession({
@@ -1215,7 +1307,10 @@ export function useCloudSync(
       role: 'guest',
       name: 'অতিথি দর্শক',
     });
-  }, [saveSession]);
+    if (wasSharedAdmin) {
+      signOut(auth).catch(() => {});
+    }
+  }, [isFirebaseSharedAdmin, saveSession]);
 
   // Explicit full Google sign-out (optional button in modal)
   const disconnectCloudAccount = useCallback(async () => {
@@ -1501,6 +1596,7 @@ export function useCloudSync(
   );
 
   const logoutUser = useCallback(() => {
+    const wasSharedAdmin = isFirebaseSharedAdmin;
     setAdminPin('');
     setAdminToken('');
     setSharedAdminToken('');
@@ -1508,13 +1604,17 @@ export function useCloudSync(
     setSharedAdmins([]);
     setTenantPinStatuses([]);
     setIsOwner(false);
+    setIsFirebaseSharedAdmin(false);
     clearAuthOnlyKeys();
     saveSession({
       isLoggedIn: false,
       role: 'guest',
       name: 'অতিথি দর্শক',
     });
-  }, [saveSession]);
+    if (wasSharedAdmin) {
+      signOut(auth).catch(() => {});
+    }
+  }, [isFirebaseSharedAdmin, saveSession]);
 
   // Refresh Main Admin access-management metadata (Shared Admins + Tenant PIN statuses)
   const refreshAccessManagementData = useCallback(async () => {
@@ -1596,14 +1696,6 @@ export function useCloudSync(
         return { success: false, error: 'কমপক্ষে ৪ সংখ্যার ভিউয়ার পিন দিন।' };
       }
 
-      if (expressAvailableRef.current === false) {
-        return {
-          success: false,
-          error:
-            'এই স্ট্যাটিক হোস্টিংয়ে (Vercel) ভিউয়ার পিন যাচাইয়ের জন্য নিরাপদ ব্যাকএন্ড API সংযুক্ত নেই। নিরাপত্তার কারণে ব্রাউজারে পিন যাচাই বন্ধ রাখা হয়েছে।',
-        };
-      }
-
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         return { success: false, error: 'ইন্টারনেট সংযোগ নেই। ভিউয়ার লগইনের জন্য অনলাইন হোন।' };
       }
@@ -1616,20 +1708,42 @@ export function useCloudSync(
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ pin: cleanPin, labelOrId: labelOrId?.trim() || undefined }),
           },
-          6000
+          10000
         );
         if (!isJsonResponse(res)) {
-          expressAvailableRef.current = false;
           return {
             success: false,
             error:
-              'এই হোস্টিংয়ে ভিউয়ার পিন যাচাইয়ের নিরাপদ সার্ভার API চালু নেই। নিরাপত্তার কারণে লগইন অনুমোদিত হয়নি।',
+              'এই হোস্টিংয়ে ভিউয়ার পিন যাচাইয়ের নিরাপদ সার্ভার API চালু নেই। নিরাপত্তার কারণে ব্রাউজারে পিন যাচাই বন্ধ রাখা হয়েছে।',
           };
         }
-        expressAvailableRef.current = true;
         const data = await res.json();
-        if (!res.ok || !data?.success || !data?.sharedAdminToken) {
+        if (!res.ok || !data?.success) {
           return { success: false, error: data?.error || 'ভুল বা অনুমোদিত নয় এমন ভিউয়ার পিন।' };
+        }
+
+        const hasCustomToken = typeof data.customToken === 'string' && data.customToken.length > 0;
+        const hasExpressToken =
+          typeof data.sharedAdminToken === 'string' && data.sharedAdminToken.length > 0;
+
+        if (!hasCustomToken && !hasExpressToken) {
+          return {
+            success: false,
+            error: 'সার্ভার থেকে নিরাপদ লগইন টোকেন পাওয়া যায়নি। আবার চেষ্টা করুন।',
+          };
+        }
+
+        if (hasCustomToken) {
+          try {
+            await signInWithCustomToken(auth, data.customToken);
+          } catch (authErr) {
+            return {
+              success: false,
+              error:
+                mapFirebaseAuthErrorBn(authErr)?.message ||
+                'নিরাপদ সেশন চালু করা যায়নি। Firebase Auth সেটিংস পরীক্ষা করুন।',
+            };
+          }
         }
 
         setAdminPin('');
@@ -1638,16 +1752,22 @@ export function useCloudSync(
         setSharedAdmins([]);
         setTenantPinStatuses([]);
         setIsOwner(false);
-        try {
-          localStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
-          localStorage.removeItem(TENANT_TOKEN_STORAGE_KEY);
-          localStorage.setItem(SHARED_ADMIN_TOKEN_STORAGE_KEY, data.sharedAdminToken);
-        } catch {}
-        setSharedAdminToken(data.sharedAdminToken);
+        setIsFirebaseAdmin(false);
+        setIsFirebaseSharedAdmin(hasCustomToken);
+        clearAuthOnlyKeys();
+        if (hasExpressToken && !hasCustomToken) {
+          expressAvailableRef.current = true;
+          try {
+            localStorage.setItem(SHARED_ADMIN_TOKEN_STORAGE_KEY, data.sharedAdminToken);
+          } catch {}
+          setSharedAdminToken(data.sharedAdminToken);
+        } else {
+          setSharedAdminToken('');
+        }
         saveSession({
           isLoggedIn: true,
           role: 'shared_admin',
-          name: data.viewer?.label || 'শেয়ার এডমিন (শুধু দর্শন)',
+          name: data.viewer?.label || 'শেয়ার অ্যাডমিন (শুধু দর্শন)',
           title: 'শুধু দর্শন',
           viewerId: data.viewer?.id,
           viewerLabel: data.viewer?.label,
@@ -2551,6 +2671,7 @@ export function useCloudSync(
     firebaseAuthReady,
     firebaseUser,
     isFirebaseAdmin,
+    isFirebaseSharedAdmin,
     firebaseConnected,
     cloudPinConfig,
     tenantCloudProfile,
