@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Zap,
   CreditCard,
@@ -10,7 +10,8 @@ import {
   Clock,
   ArrowRight,
   Phone,
-  FileCheck
+  FileCheck,
+  AlertTriangle
 } from 'lucide-react';
 import { BillRecord, Room, BuildingSettings, PaymentRecord } from '../types';
 import { formatCurrency, formatNum, formatMonthName, FLOOR_NAMES_BN } from '../constants';
@@ -40,7 +41,7 @@ export const PayBillModal: React.FC<PayBillModalProps> = ({
   const totalDue = bill ? bill.due : room.rent;
 
   const [paymentType, setPaymentType] = useState<'electricity' | 'both' | 'custom'>('electricity');
-  const [method, setMethod] = useState<'bkash' | 'nagad' | 'rocket' | 'cash'>('bkash');
+  const [method, setMethod] = useState<'bkash' | 'nagad' | 'rocket' | 'cash'>('cash');
   const [amount, setAmount] = useState<number>(electricityDue > 0 ? electricityDue : totalDue);
   const [trxId, setTrxId] = useState('');
   const [senderPhone, setSenderPhone] = useState(room.phone || '');
@@ -49,15 +50,45 @@ export const PayBillModal: React.FC<PayBillModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submittedSuccess, setSubmittedSuccess] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [showCashNotice, setShowCashNotice] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (isOpen) {
+      setShowCashNotice(true);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
-  const directorPhone = settings.landlordPhone || '০১৭১১-০০০০০০';
-  const bkashNumber = settings.bkashNumber || directorPhone;
-  const nagadNumber = settings.nagadNumber || directorPhone;
+  const PAYMENT_NUMBER = '01304600121';
+  const CASH_WARNING_TEXT =
+    'কেউ বিকাশ বা নগদে টাকা পাঠাবেন না, বাড়িওয়ালার সাথে যোগাযোগ করে ক্যাশ প্রদান করুন।';
+
+  const normalizePaymentNumber = (val?: string) => {
+    const trimmed = (val || '').trim();
+    if (!trimmed || trimmed.includes('01939022271') || trimmed.includes('09638194963')) {
+      return PAYMENT_NUMBER;
+    }
+    return trimmed;
+  };
+  const bkashNumber = normalizePaymentNumber(settings.bkashNumber);
+  const nagadNumber = normalizePaymentNumber(settings.nagadNumber);
 
   const handleCopyNumber = (num: string, label: string) => {
-    navigator.clipboard.writeText(num);
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(num).catch(() => {});
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = num;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+    } catch {}
     setCopiedNumber(label);
     setTimeout(() => setCopiedNumber(null), 2000);
   };
@@ -147,6 +178,24 @@ export const PayBillModal: React.FC<PayBillModalProps> = ({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="p-5 sm:p-6 space-y-4">
+            {/* Prominent Cash-Payment Warning Banner */}
+            <div
+              role="alert"
+              className="p-4 rounded-xl bg-gradient-to-r from-red-50 via-amber-50 to-red-50 border-2 border-red-400 shadow-sm flex items-start gap-3"
+            >
+              <div className="w-10 h-10 rounded-xl bg-red-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                <AlertTriangle className="w-6 h-6" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-xs font-extrabold text-red-700 tracking-wide">
+                  জরুরি সতর্কবার্তা
+                </div>
+                <p className="text-sm sm:text-[15px] font-bold text-red-950 leading-relaxed">
+                  {CASH_WARNING_TEXT}
+                </p>
+              </div>
+            </div>
+
             {errorText && (
               <div className="px-3.5 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
                 {errorText}
@@ -350,6 +399,39 @@ export const PayBillModal: React.FC<PayBillModalProps> = ({
         )}
 
       </div>
+
+      {/* Opening Popup Notice for Cash Payment */}
+      {showCashNotice && !submittedSuccess && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cash-warning-popup-title"
+        >
+          <div className="w-full max-w-sm bg-white rounded-2xl border-2 border-amber-400 shadow-2xl overflow-hidden">
+            <div className="bg-gradient-to-r from-red-600 to-amber-500 px-5 py-4 flex items-center gap-3 text-white">
+              <div className="w-10 h-10 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-6 h-6 text-white" />
+              </div>
+              <h4 id="cash-warning-popup-title" className="text-base font-extrabold">
+                জরুরি পেমেন্ট নোটিশ
+              </h4>
+            </div>
+            <div className="p-5 space-y-4 text-center">
+              <p className="text-[15px] sm:text-base font-bold text-red-950 leading-relaxed bg-amber-50 border border-red-200 rounded-xl p-4">
+                {CASH_WARNING_TEXT}
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowCashNotice(false)}
+                className="w-full py-3 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-bold shadow-sm transition-colors"
+              >
+                বুঝেছি, বন্ধ করুন
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

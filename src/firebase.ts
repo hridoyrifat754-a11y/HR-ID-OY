@@ -6,11 +6,13 @@ import {
   getFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  memoryLocalCache,
   doc,
   getDocFromServer,
   Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import { isSmartTVBrowser } from './utils/tvCompat';
 
 export const ADMIN_GOOGLE_EMAIL = 'hridoyrifat754@gmail.com';
 export const BUILDING_DOC_ID = 'alam-khan-building';
@@ -43,6 +45,20 @@ googleProvider.setCustomParameters({
 });
 
 function createFirestoreInstance(): Firestore {
+  if (isSmartTVBrowser()) {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          localCache: memoryLocalCache(),
+          experimentalForceLongPolling: true,
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
+  }
   try {
     return initializeFirestore(
       app,

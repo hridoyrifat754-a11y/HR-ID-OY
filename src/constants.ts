@@ -136,6 +136,8 @@ export const DEFAULT_SETTINGS: BuildingSettings = {
   landlordName: 'হৃদয়',
   landlordTitle: 'কর্তৃপক্ষ',
   landlordPhone: '01939022271 / 09638194963',
+  bkashNumber: '01304600121',
+  nagadNumber: '01304600121',
   defaultUnitRate: 12,
   useBengaliDigits: true,
 };

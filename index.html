@@ -420,10 +420,43 @@
 
     <script>
       (function () {
-        // ES5-safe polyfills for older Smart TV browsers (Chrome 64-91 / Tizen / webOS)
+        // Early Smart TV detection (LG webOS, Samsung Tizen, NetCast, BRAVIA, etc.)
+        try {
+          var earlyUa = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+          window.__AK_IS_SMART_TV__ = /webOS|Web0S|Tizen|SmartTV|SMART-TV|NetCast|BRAVIA|Viera|Roku|PlayStation|HbbTV|Android TV|GoogleTV|CrKey|Hisense|Opera TV|InettvBrowser|Xbox|AppleTV|\bTV\b/i.test(earlyUa);
+          if (window.__AK_IS_SMART_TV__ && typeof navigator !== 'undefined' && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+            navigator.serviceWorker.getRegistrations().then(function (regs) {
+              for (var i = 0; i < regs.length; i++) {
+                try { regs[i].unregister(); } catch (e) {}
+              }
+            }).catch(function () {});
+          }
+        } catch (e) {}
+
+        // ES5-safe polyfills for older Smart TV browsers (Chrome 64-91 / Tizen / webOS / Safari 12)
         try {
           if (typeof globalThis === 'undefined') {
             window.globalThis = window;
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof Object.hasOwn !== 'function') {
+            Object.hasOwn = function (obj, prop) {
+              return Object.prototype.hasOwnProperty.call(obj, prop);
+            };
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout !== 'function' && typeof AbortController !== 'undefined') {
+            AbortSignal.timeout = function (ms) {
+              var controller = new AbortController();
+              setTimeout(function () {
+                try { controller.abort(); } catch (e) {}
+              }, ms);
+              return controller.signal;
+            };
           }
         } catch (e) {}
 
@@ -650,12 +683,16 @@
         } catch (e) {}
 
         setTimeout(function () {
-          if (!window.__ALAM_KHAN_MOUNTED__) {
-            var ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : 'unknown';
-            var detail = lastErrorText || ('Boot timeout (>8s). React did not mount.\nStorage: ' + (window.__akStorageAvailable ? 'ok' : 'blocked') + '\nUA: ' + ua);
-            handleBootFailure(null, detail);
+          var rootEl = document.getElementById('root');
+          var hasMountedDom = Boolean(rootEl && rootEl.childNodes && rootEl.childNodes.length > 0);
+          if (window.__ALAM_KHAN_MOUNTED__ || hasMountedDom) {
+            window.__akFinishBootSplash();
+            return;
           }
-        }, 8000);
+          var ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : 'unknown';
+          var detail = lastErrorText || ('Boot timeout (>4s). React did not mount yet.\nTV Mode: ' + (window.__AK_IS_SMART_TV__ ? 'yes' : 'no') + '\nStorage: ' + (window.__akStorageAvailable ? 'ok' : 'blocked') + '\nUA: ' + ua);
+          handleBootFailure('অ্যাপ লোড হতে বেশি সময় নিচ্ছে। প্রয়োজনে নিচের বোতামে চাপ দিন।', detail);
+        }, 4000);
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>

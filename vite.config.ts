@@ -104,7 +104,7 @@ export default defineConfig(() => {
       }),
     ],
     build: {
-      target: ['es2017', 'chrome64'],
+      target: ['es2017', 'chrome64', 'safari12'],
       cssTarget: 'chrome64',
       chunkSizeWarningLimit: 900,
       rolldownOptions: {

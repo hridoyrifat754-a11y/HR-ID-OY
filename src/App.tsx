@@ -214,6 +214,23 @@ export default function App() {
   // Active tab state
   const [activeTab, setActiveTab] = useState<string>('dashboard');
 
+  // Hard 4s fallback so the boot splash screen can NEVER stay stuck on Smart TVs or slow networks
+  useEffect(() => {
+    const splashTimer = setTimeout(() => {
+      try {
+        const win = window as unknown as {
+          __ALAM_KHAN_MOUNTED__?: boolean;
+          __akFinishBootSplash?: () => void;
+        };
+        win.__ALAM_KHAN_MOUNTED__ = true;
+        if (typeof win.__akFinishBootSplash === 'function') {
+          win.__akFinishBootSplash();
+        }
+      } catch {}
+    }, 4000);
+    return () => clearTimeout(splashTimer);
+  }, []);
+
   // Keep role-protected tabs safe after logout / role change
   useEffect(() => {
     if (activeTab === 'admin-share' && !isMainAdmin) {

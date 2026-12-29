@@ -393,9 +393,13 @@ export function useCloudSync(
     };
   }, []);
 
-  // Subscribe to Firebase Auth state
+  // Subscribe to Firebase Auth state (with 4s hard fallback so Smart TVs never hang)
   useEffect(() => {
+    const authFallbackTimer = setTimeout(() => {
+      setFirebaseAuthReady(true);
+    }, 4000);
     const unsub = onAuthStateChanged(auth, async (user) => {
+      clearTimeout(authFallbackTimer);
       setFirebaseUser(user);
       if (!user) {
         setIsFirebaseAdmin(false);
