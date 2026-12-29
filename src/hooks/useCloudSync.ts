@@ -56,6 +56,7 @@ import {
   updateSharedAdminStatusInFirestore,
   updateTenantApprovalInFirestore,
   verifyAdminAccount,
+  getLastAdminVerifyFailure,
   verifyPinAgainstConfig,
 } from '../services/firestoreService';
 import {
@@ -606,7 +607,8 @@ export function useCloudSync(
             ? `শুধুমাত্র কর্তৃপক্ষের অনুমোদিত Google অ্যাকাউন্ট (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন ক্লাউড সংযোগ করা যাবে।`
             : !user.emailVerified
             ? 'আপনার Google ইমেইলটি Firebase-এ verified নয়। অনুগ্রহ করে Google অ্যাকাউন্ট পুনরায় যাচাই করে চেষ্টা করুন।'
-            : 'সঠিক এডমিন ইমেইল পাওয়া গেলেও Firestore এডমিন রেকর্ড যাচাই করা যায়নি। ইন্টারনেট সংযোগ বা Firestore Rules পরীক্ষা করে আবার চেষ্টা করুন।';
+            : 'সঠিক এডমিন ইমেইল পাওয়া গেলেও Firestore এডমিন রেকর্ড যাচাই করা যায়নি। ইন্টারনেট সংযোগ বা Firestore Rules পরীক্ষা করে আবার চেষ্টা করুন।' +
+              (getLastAdminVerifyFailure() ? ` [Firestore: ${getLastAdminVerifyFailure()}]` : '');
           recordAuthDiagnostic(diagCode, msg, 'redirect', userMeta);
           return;
         }
@@ -1166,7 +1168,8 @@ export function useCloudSync(
           ? `শুধুমাত্র কর্তৃপক্ষের অনুমোদিত Google অ্যাকাউন্ট (${ADMIN_GOOGLE_EMAIL}) দিয়ে এডমিন ক্লাউড সংযোগ করা যাবে।`
           : !user.emailVerified
           ? 'আপনার Google ইমেইলটি Firebase-এ verified নয়। অনুগ্রহ করে Google অ্যাকাউন্ট পুনরায় যাচাই করে চেষ্টা করুন।'
-          : 'সঠিক এডমিন ইমেইল পাওয়া গেলেও Firestore এডমিন রেকর্ড যাচাই করা যায়নি। ইন্টারনেট সংযোগ বা Firestore Rules পরীক্ষা করে আবার চেষ্টা করুন।';
+          : 'সঠিক এডমিন ইমেইল পাওয়া গেলেও Firestore এডমিন রেকর্ড যাচাই করা যায়নি। ইন্টারনেট সংযোগ বা Firestore Rules পরীক্ষা করে আবার চেষ্টা করুন।' +
+              (getLastAdminVerifyFailure() ? ` [Firestore: ${getLastAdminVerifyFailure()}]` : '');
         recordAuthDiagnostic(diagCode, msg, 'popup', userMeta);
         return {
           success: false,

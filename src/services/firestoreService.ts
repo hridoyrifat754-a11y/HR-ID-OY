@@ -481,6 +481,13 @@ export async function saveAdminPinConfigToFirestore(
 
 const adminVerifyInFlight = new Map<string, Promise<boolean>>();
 
+let lastAdminVerifyFailure = '';
+
+/** Short, non-sensitive description of why the last admin Firestore verification failed. */
+export function getLastAdminVerifyFailure(): string {
+  return lastAdminVerifyFailure;
+}
+
 export async function verifyAdminAccount(user: User | null): Promise<boolean> {
   if (!user) return false;
   const userEmail = getNormalizedAuthEmail(user);
@@ -498,6 +505,7 @@ export async function verifyAdminAccount(user: User | null): Promise<boolean> {
 
   const job = (async (): Promise<boolean> => {
     const adminPath = `admins/${user.uid}`;
+    lastAdminVerifyFailure = '';
     try {
       // Ensure Firebase ID token (with email_verified + email claims) is minted before Firestore RPCs
       await user.getIdToken();
@@ -567,7 +575,9 @@ export async function verifyAdminAccount(user: User | null): Promise<boolean> {
     } catch (error) {
       // Fail closed: never treat a Google email match as Admin authorization
       // when the Firestore admin record could not be verified or written.
-      logFirestoreError(error, OperationType.WRITE, adminPath);
+      const failInfo = logFirestoreError(error, OperationType.WRITE, adminPath);
+      const failCode = String((error as { code?: unknown } | null)?.code || 'unknown');
+      lastAdminVerifyFailure = `${failCode} | ${String(failInfo.error).replace(/\s+/g, ' ').slice(0, 140)}`;
       return false;
     }
     return true;
