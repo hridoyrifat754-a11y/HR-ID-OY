@@ -479,16 +479,21 @@ export async function saveAdminPinConfigToFirestore(
   }
 }
 
+export interface AdminVerifyErrorInfo {
+  code: string;
+  message: string;
+  step?: 'token' | 'read' | 'write';
+}
+
 const adminVerifyInFlight = new Map<string, Promise<boolean>>();
+let lastAdminVerifyError: AdminVerifyErrorInfo | null = null;
 
-let lastAdminVerifyFailure = '';
-
-/** Short, non-sensitive description of why the last admin Firestore verification failed. */
-export function getLastAdminVerifyFailure(): string {
-  return lastAdminVerifyFailure;
+export function getLastAdminVerifyError(): AdminVerifyErrorInfo | null {
+  return lastAdminVerifyError;
 }
 
 export async function verifyAdminAccount(user: User | null): Promise<boolean> {
+  lastAdminVerifyError = null;
   if (!user) return false;
   const userEmail = getNormalizedAuthEmail(user);
   // Firestore Security Rules require the Firebase Auth email_verified claim.
@@ -505,11 +510,12 @@ export async function verifyAdminAccount(user: User | null): Promise<boolean> {
 
   const job = (async (): Promise<boolean> => {
     const adminPath = `admins/${user.uid}`;
-    lastAdminVerifyFailure = '';
+    let step: 'token' | 'read' | 'write' = 'token';
     try {
       // Ensure Firebase ID token (with email_verified + email claims) is minted before Firestore RPCs
       await user.getIdToken();
 
+      step = 'read';
       const adminRef = doc(db, 'admins', user.uid);
       let existingData: Record<string, unknown> | null = null;
       const readAdminDoc = async () => {
@@ -552,6 +558,7 @@ export async function verifyAdminAccount(user: User | null): Promise<boolean> {
         !existingData.createdAt;
 
       if (needsWrite) {
+        step = 'write';
         const adminPayload = {
           uid: clampStr(user.uid, 128),
           email: clampStr(userEmail, 120),
@@ -572,12 +579,21 @@ export async function verifyAdminAccount(user: User | null): Promise<boolean> {
           }
         }
       }
+      lastAdminVerifyError = null;
     } catch (error) {
       // Fail closed: never treat a Google email match as Admin authorization
       // when the Firestore admin record could not be verified or written.
-      const failInfo = logFirestoreError(error, OperationType.WRITE, adminPath);
-      const failCode = String((error as { code?: unknown } | null)?.code || 'unknown');
-      lastAdminVerifyFailure = `${failCode} | ${String(failInfo.error).replace(/\s+/g, ' ').slice(0, 140)}`;
+      const rawCode =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      const rawMsg = error instanceof Error ? error.message : String(error || '');
+      lastAdminVerifyError = {
+        code: rawCode || 'unknown',
+        message: clampStr(rawMsg || 'Unknown Firestore error', 220),
+        step,
+      };
+      logFirestoreError(error, step === 'read' ? OperationType.GET : OperationType.WRITE, adminPath);
       return false;
     }
     return true;

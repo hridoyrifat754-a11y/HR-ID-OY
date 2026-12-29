@@ -19,14 +19,22 @@ export class AppErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: Error): State {
+    const msg = error?.message || 'অপ্রত্যাশিত ত্রুটি ঘটেছে।';
+    const labeled = error?.name && error.name !== 'Error' ? `${error.name}: ${msg}` : msg;
     return {
       hasError: true,
-      errorMessage: error?.message || 'অপ্রত্যাশিত ত্রুটি ঘটেছে।',
+      errorMessage: labeled,
     };
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error('Application boundary caught error:', error, info);
+    try {
+      const w = window as unknown as { __akFinishBootSplash?: () => void };
+      if (typeof w.__akFinishBootSplash === 'function') {
+        w.__akFinishBootSplash();
+      }
+    } catch {}
   }
 
   render() {

@@ -31,6 +31,10 @@
     <style>
       #ak-boot-screen {
         position: fixed;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        left: 0;
         inset: 0;
         z-index: 9999;
         display: flex;
@@ -56,6 +60,10 @@
       }
       .ak-boot-grid {
         position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        left: 0;
         inset: 0;
         pointer-events: none;
         background-image:
@@ -86,6 +94,10 @@
       }
       .ak-ring-outer {
         position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        left: 0;
         inset: 0;
         border-radius: 50%;
         border: 1px solid rgba(217, 177, 95, 0.28);
@@ -95,6 +107,10 @@
       }
       .ak-ring-inner {
         position: absolute;
+        top: 10px;
+        right: 10px;
+        bottom: 10px;
+        left: 10px;
         inset: 10px;
         border-radius: 50%;
         border: 1px dashed rgba(52, 211, 153, 0.36);
@@ -102,6 +118,10 @@
       }
       .ak-ring-aura {
         position: absolute;
+        top: 18px;
+        right: 18px;
+        bottom: 18px;
+        left: 18px;
         inset: 18px;
         border-radius: 50%;
         background: radial-gradient(circle, rgba(217, 177, 95, 0.18) 0%, rgba(16, 185, 129, 0.12) 55%, transparent 74%);
@@ -201,6 +221,10 @@
       #ak-boot-bar::after {
         content: '';
         position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        left: 0;
         inset: 0;
         width: 48%;
         border-radius: 999px;
@@ -213,6 +237,26 @@
         color: rgba(203, 213, 225, 0.85);
         max-width: 290px;
         line-height: 1.55;
+      }
+      #ak-boot-error-detail {
+        display: none;
+        margin-top: 12px;
+        padding: 10px 12px;
+        width: 100%;
+        max-width: 320px;
+        box-sizing: border-box;
+        border-radius: 10px;
+        border: 1px solid rgba(252, 165, 165, 0.45);
+        background: rgba(127, 29, 29, 0.42);
+        color: #fee2e2;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        line-height: 1.45;
+        text-align: left;
+        word-break: break-word;
+        white-space: pre-wrap;
+        max-height: 140px;
+        overflow: auto;
       }
       #ak-boot-actions {
         display: none;
@@ -364,6 +408,7 @@
 
         <div id="ak-boot-bar" aria-hidden="true"></div>
         <p id="ak-boot-status">হিসাব ও রুম তথ্য প্রস্তুত হচ্ছে...</p>
+        <div id="ak-boot-error-detail" role="alert"></div>
 
         <div id="ak-boot-actions">
           <button type="button" class="ak-retry-btn" onclick="window.__akClearSwAndReload && window.__akClearSwAndReload()">
@@ -375,8 +420,85 @@
 
     <script>
       (function () {
+        // ES5-safe polyfills for older Smart TV browsers (Chrome 64-91 / Tizen / webOS)
+        try {
+          if (typeof globalThis === 'undefined') {
+            window.globalThis = window;
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof Promise !== 'undefined' && Promise.prototype && typeof Promise.prototype.finally !== 'function') {
+            Promise.prototype.finally = function (cb) {
+              var P = this.constructor;
+              return this.then(
+                function (val) {
+                  return P.resolve(typeof cb === 'function' ? cb() : undefined).then(function () { return val; });
+                },
+                function (reason) {
+                  return P.resolve(typeof cb === 'function' ? cb() : undefined).then(function () { throw reason; });
+                }
+              );
+            };
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof window.queueMicrotask !== 'function') {
+            window.queueMicrotask = function (cb) {
+              if (typeof Promise !== 'undefined' && Promise.resolve) {
+                Promise.resolve().then(cb).catch(function (err) {
+                  setTimeout(function () { throw err; }, 0);
+                });
+              } else {
+                setTimeout(cb, 0);
+              }
+            };
+          }
+        } catch (e) {}
+
+        try {
+          if (window.crypto && typeof window.crypto.randomUUID !== 'function') {
+            window.crypto.randomUUID = function () {
+              var bytes = new Array(16);
+              if (typeof window.crypto.getRandomValues === 'function' && typeof Uint8Array !== 'undefined') {
+                var arr = new Uint8Array(16);
+                window.crypto.getRandomValues(arr);
+                for (var i = 0; i < 16; i++) bytes[i] = arr[i];
+              } else {
+                for (var j = 0; j < 16; j++) bytes[j] = Math.floor(Math.random() * 256);
+              }
+              bytes[6] = (bytes[6] & 0x0f) | 0x40;
+              bytes[8] = (bytes[8] & 0x3f) | 0x80;
+              var hex = '';
+              for (var k = 0; k < 16; k++) {
+                var h = bytes[k].toString(16);
+                hex += (h.length === 1 ? '0' : '') + h;
+                if (k === 3 || k === 5 || k === 7 || k === 9) hex += '-';
+              }
+              return hex;
+            };
+          }
+        } catch (e) {}
+
+        try {
+          var probeKey = '__ak_tv_probe__';
+          window.localStorage.setItem(probeKey, '1');
+          window.localStorage.removeItem(probeKey);
+          window.__akStorageAvailable = true;
+        } catch (e) {
+          window.__akStorageAvailable = false;
+        }
+
         var bootStartedAt = Date.now();
         var bootDismissed = false;
+        var lastErrorText = '';
+
+        function clampErrorText(raw) {
+          var s = String(raw || '');
+          if (s.length > 360) return s.slice(0, 360) + '...';
+          return s;
+        }
 
         window.__akFinishBootSplash = function () {
           if (bootDismissed) return;
@@ -387,7 +509,11 @@
           var minShow = 520;
           var delay = Math.max(0, minShow - elapsed);
           setTimeout(function () {
-            splash.classList.add('ak-boot-exit');
+            if (splash.classList && splash.classList.add) {
+              splash.classList.add('ak-boot-exit');
+            } else {
+              splash.style.opacity = '0';
+            }
             setTimeout(function () {
               if (splash && splash.parentNode) {
                 splash.parentNode.removeChild(splash);
@@ -398,66 +524,138 @@
 
         window.__akClearSwAndReload = function () {
           var jobs = [];
+          var done = function () {
+            try {
+              var href = String(window.location.href || '/');
+              var sep = href.indexOf('?') === -1 ? '?' : '&';
+              window.location.replace(href.replace(/([?&])_r=\d+(&?)/, '$1').replace(/[?&]$/, '') + sep + '_r=' + String(Date.now()));
+            } catch (e2) {
+              window.location.reload();
+            }
+          };
           try {
-            if ('serviceWorker' in navigator) {
+            if (typeof navigator !== 'undefined' && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
               jobs.push(
                 navigator.serviceWorker.getRegistrations().then(function (regs) {
-                  return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                  var list = [];
+                  for (var i = 0; i < regs.length; i++) {
+                    list.push(regs[i].unregister());
+                  }
+                  return Promise.all(list);
                 })
               );
             }
-            if ('caches' in window) {
+            if (typeof window.caches !== 'undefined' && window.caches && window.caches.keys) {
               jobs.push(
-                caches.keys().then(function (keys) {
-                  return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                window.caches.keys().then(function (keys) {
+                  var list = [];
+                  for (var i = 0; i < keys.length; i++) {
+                    list.push(window.caches.delete(keys[i]));
+                  }
+                  return Promise.all(list);
                 })
               );
             }
           } catch (e) {}
-          Promise.all(jobs).finally(function () {
-            try {
-              var u = new URL(window.location.href);
-              u.searchParams.set('_r', String(Date.now()));
-              window.location.replace(u.toString());
-            } catch (e2) {
-              window.location.reload();
-            }
-          });
+          if (typeof Promise !== 'undefined' && jobs.length > 0) {
+            Promise.all(jobs).then(done, done);
+          } else {
+            done();
+          }
         };
 
-        function handleBootFailure(reason) {
+        function handleBootFailure(reason, detail) {
+          if (detail) {
+            lastErrorText = clampErrorText(detail);
+          }
           if (window.__ALAM_KHAN_MOUNTED__) return;
           var statusEl = document.getElementById('ak-boot-status');
+          var detailEl = document.getElementById('ak-boot-error-detail');
           var barEl = document.getElementById('ak-boot-bar');
           var actionsEl = document.getElementById('ak-boot-actions');
           if (statusEl) {
             statusEl.style.color = '#fecaca';
             statusEl.textContent = reason || 'অ্যাপ চালু হতে বিলম্ব হচ্ছে। ইন্টারনেট সংযোগ পরীক্ষা করুন। প্রয়োজন হলে নিচের বোতাম দিয়ে অ্যাপের পুরোনো ক্যাশ পরিষ্কার করে পুনরায় চালু করুন।';
           }
+          if (detailEl && lastErrorText) {
+            detailEl.style.display = 'block';
+            detailEl.textContent = lastErrorText;
+          }
           if (barEl) barEl.style.display = 'none';
           if (actionsEl) actionsEl.style.display = 'block';
         }
+
+        window.__akShowBootError = function (err, source) {
+          var msg = '';
+          if (err && typeof err === 'object') {
+            msg = (err.name ? err.name + ': ' : '') + (err.message || String(err));
+          } else {
+            msg = String(err || 'Unknown startup error');
+          }
+          if (source) msg += '\n[' + source + ']';
+          handleBootFailure('অ্যাপ চালুর সময় ত্রুটি পাওয়া গেছে। নিচের তথ্যটি দেখুন:', msg);
+        };
+
+        window.onerror = function (message, source, lineno, colno, error) {
+          var parts = [];
+          if (error && error.name && error.message) {
+            parts.push(error.name + ': ' + error.message);
+          } else if (message) {
+            parts.push(String(message));
+          }
+          if (source) {
+            var loc = String(source);
+            if (lineno) loc += ':' + lineno + (colno ? ':' + colno : '');
+            parts.push('Source: ' + loc);
+          }
+          if (parts.length > 0 && !window.__ALAM_KHAN_MOUNTED__) {
+            handleBootFailure('ব্রাউজারে স্ক্রিপ্ট এরর হয়েছে (পুরোনো ব্রাউজার বা ক্যাশ সমস্যা হতে পারে):', parts.join('\n'));
+          }
+          return false;
+        };
 
         window.addEventListener('error', function (ev) {
           if (window.__ALAM_KHAN_MOUNTED__) return;
           var target = ev && ev.target;
           var isScript = target && target.tagName === 'SCRIPT';
-          if (isScript || (ev && ev.message)) {
-            handleBootFailure('পুরোনো ব্রাউজার ক্যাশ বা নেটওয়ার্কের কারণে অ্যাপ চালু হয়নি।');
+          if (isScript) {
+            var src = target.getAttribute ? (target.getAttribute('src') || 'module script') : 'module script';
+            handleBootFailure('অ্যাপের প্রয়োজনীয় স্ক্রিপ্ট ফাইল লোড হয়নি।', 'Script failed: ' + src);
+          } else if (ev && ev.message) {
+            var msg = String(ev.message);
+            if (ev.filename) msg += '\nSource: ' + ev.filename + (ev.lineno ? ':' + ev.lineno : '');
+            handleBootFailure('পুরোনো ব্রাউজার ক্যাশ বা স্ক্রিপ্ট এররের কারণে অ্যাপ চালু হয়নি।', msg);
           }
         }, true);
 
-        window.addEventListener('unhandledrejection', function () {
+        window.addEventListener('unhandledrejection', function (ev) {
           if (!window.__ALAM_KHAN_MOUNTED__) {
-            handleBootFailure('নেটওয়ার্ক বা মডিউল লোড হতে সমস্যা হয়েছে।');
+            var r = ev && ev.reason;
+            var msg = r && typeof r === 'object'
+              ? ((r.name ? r.name + ': ' : '') + (r.message || String(r)))
+              : String(r || 'Unhandled promise rejection');
+            handleBootFailure('নেটওয়ার্ক বা মডিউল লোড হতে সমস্যা হয়েছে।', msg);
           }
         });
 
+        // Show clear message if browser does not support ES Modules at all
+        try {
+          var testScript = document.createElement('script');
+          if (!('noModule' in testScript)) {
+            handleBootFailure(
+              'এই টিভি ব্রাউজারটি অত্যন্ত পুরোনো (ES Modules সাপোর্ট করে না)। অনুগ্রহ করে Chrome বা আধুনিক ব্রাউজার ব্যবহার করুন।',
+              'Browser lacks script[type="module"] support.\nUA: ' + (navigator.userAgent || 'unknown')
+            );
+          }
+        } catch (e) {}
+
         setTimeout(function () {
           if (!window.__ALAM_KHAN_MOUNTED__) {
-            handleBootFailure();
+            var ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : 'unknown';
+            var detail = lastErrorText || ('Boot timeout (>8s). React did not mount.\nStorage: ' + (window.__akStorageAvailable ? 'ok' : 'blocked') + '\nUA: ' + ua);
+            handleBootFailure(null, detail);
           }
-        }, 7000);
+        }, 8000);
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>

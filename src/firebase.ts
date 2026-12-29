@@ -143,6 +143,8 @@ export interface AuthDiagnosticInfo extends SafeAuthEnvInfo {
   returnedProviderEmail?: string | null;
   returnedProviderId?: string | null;
   returnedEmailVerified?: boolean | null;
+  firestoreErrorCode?: string | null;
+  firestoreErrorMessage?: string | null;
   timestamp: string;
 }
 

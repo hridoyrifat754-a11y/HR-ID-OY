@@ -795,6 +795,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         Verified: <span className={authDiagnostic.returnedEmailVerified ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>{authDiagnostic.returnedEmailVerified ? 'true' : 'false'}</span>
                       </div>
                     )}
+                    {authDiagnostic.firestoreErrorCode && (
+                      <div className="sm:col-span-2 break-words">
+                        Firestore Code: <span className="font-bold text-rose-700">{authDiagnostic.firestoreErrorCode}</span>
+                      </div>
+                    )}
+                    {authDiagnostic.firestoreErrorMessage && (
+                      <div className="sm:col-span-2 break-words">
+                        Firestore Error: <span className="font-semibold text-rose-800">{authDiagnostic.firestoreErrorMessage}</span>
+                      </div>
+                    )}
                     <div className="truncate">Origin: <span className="font-semibold">{authDiagnostic.origin || '-'}</span></div>
                     <div className="truncate">Auth Domain: <span className="font-semibold">{authDiagnostic.authDomain || '-'}</span></div>
                     <div>App Check Key: <span className={authDiagnostic.hasAppCheckSiteKey ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'}>{authDiagnostic.hasAppCheckSiteKey ? 'সেট করা আছে' : 'সেট করা নেই'}</span></div>
