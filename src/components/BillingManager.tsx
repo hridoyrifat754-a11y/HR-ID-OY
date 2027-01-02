@@ -103,6 +103,10 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
   const [month, setMonth] = useState<string>(selectedMonth);
   const [prev, setPrev] = useState<number>(0);
   const [now, setNow] = useState<number>(0);
+  const [billRent, setBillRent] = useState<number>(0);
+  const [billRate, setBillRate] = useState<number>(settings.defaultUnitRate || 12);
+  const [manualSharedEnabled, setManualSharedEnabled] = useState<boolean>(false);
+  const [manualSharedValue, setManualSharedValue] = useState<number>(0);
   const [other, setOther] = useState<number>(0);
   const [note, setNote] = useState<string>('');
   const [paid, setPaid] = useState<number>(0);
@@ -167,9 +171,19 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
     if (existingBillThisMonth) {
       setPrev(existingBillThisMonth.prev);
       setNow(existingBillThisMonth.now);
+      setBillRent(existingBillThisMonth.rent);
+      setBillRate(existingBillThisMonth.rate || currentRoom.rate || settings.defaultUnitRate || 12);
       setOther(existingBillThisMonth.other);
       setNote(existingBillThisMonth.note || '');
       setPaid(existingBillThisMonth.paid);
+      const autoSh = getRoomSharedElectricity(selectedRoomNo, month).amount;
+      if (Math.abs(existingBillThisMonth.sharedElectricity - autoSh) > 0.01) {
+        setManualSharedEnabled(true);
+        setManualSharedValue(existingBillThisMonth.sharedElectricity);
+      } else {
+        setManualSharedEnabled(false);
+        setManualSharedValue(autoSh);
+      }
       return;
     }
 
@@ -181,14 +195,19 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
       setPrev(pastBills[0].now);
       setNow(pastBills[0].now);
     } else {
-      setPrev(0);
-      setNow(0);
+      const defPrev = currentRoom.defaultPrevReading ?? 0;
+      setPrev(defPrev);
+      setNow(currentRoom.defaultCurrReading ?? defPrev);
     }
 
-    setOther(0);
+    setBillRent(currentRoom.rent || 0);
+    setBillRate(currentRoom.rate ?? settings.defaultUnitRate ?? 12);
+    setManualSharedEnabled(false);
+    setManualSharedValue(getRoomSharedElectricity(selectedRoomNo, month).amount);
+    setOther(currentRoom.defaultWasteBill ?? 0);
     setNote('');
     setPaid(0);
-  }, [selectedRoomNo, month, bills, currentRoom]);
+  }, [selectedRoomNo, month, bills, currentRoom, settings.defaultUnitRate]);
 
   // Current selected unit object (unit mode)
   const currentUnit = useMemo(
@@ -245,13 +264,16 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
     setCombinedNow(totalNowSum);
   }, [currentUnit, month, bills, rooms]);
 
-  // Single-room calculations
-  const units = Math.max(0, now - prev);
-  const rate = currentRoom?.rate || settings.defaultUnitRate || 12;
-  const rent = currentRoom?.rent || 0;
+  // Single-room calculations (all editable!)
+  const units = Math.max(0, Math.round((now - prev) * 100) / 100);
+  const rate = Math.max(0, Number(billRate) || 0);
+  const rent = Math.max(0, Number(billRent) || 0);
+  const effectiveSharedElectricity = manualSharedEnabled
+    ? Math.max(0, Math.round((Number(manualSharedValue) || 0) * 100) / 100)
+    : sharedElectricity;
   const electricityCost = Math.round(units * rate * 100) / 100;
-  const total = rent + electricityCost + sharedElectricity + other;
-  const due = Math.max(0, total - paid);
+  const total = Math.round((rent + electricityCost + effectiveSharedElectricity + other) * 100) / 100;
+  const due = Math.max(0, Math.round((total - paid) * 100) / 100);
 
   // Save single-room bill
   const handleSubmitSingle = (e: React.FormEvent) => {
@@ -286,7 +308,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
       rate,
       electricityCost,
       rent,
-      sharedElectricity,
+      sharedElectricity: effectiveSharedElectricity,
       other,
       note,
       total,
@@ -623,13 +645,15 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  মাসিক ঘর ভাড়া (৳)
+                  মাসিক ঘর ভাড়া (৳ এডিটযোগ্য)
                 </label>
                 <input
-                  type="text"
-                  value={formatCurrency(rent, useBn)}
-                  readOnly
-                  className="w-full px-3 py-2 text-sm bg-slate-100 border border-slate-200 rounded-lg font-mono font-bold text-slate-900 cursor-not-allowed"
+                  type="number"
+                  min="0"
+                  step="50"
+                  value={billRent}
+                  onChange={(e) => setBillRent(parseFloat(e.target.value) || 0)}
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500"
                 />
               </div>
             </div>
@@ -668,26 +692,55 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  ব্যবহৃত ইউনিট ও খরচ
+                  ইউনিট রেট (৳) ও নিজস্ব বিল
                 </label>
-                <div className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg font-mono font-bold text-blue-700">
-                  {formatNum(units, useBn)} ইউনিট = {formatCurrency(electricityCost, useBn)}
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    value={billRate}
+                    onChange={(e) => setBillRate(parseFloat(e.target.value) || 0)}
+                    className="w-20 px-2 py-2 text-sm bg-white border border-slate-300 rounded-lg font-mono font-bold text-blue-700"
+                    title="প্রতি ইউনিট দর (৳)"
+                  />
+                  <div className="flex-1 px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg font-mono font-bold text-blue-800 truncate">
+                    {formatNum(units, useBn)}u = {formatCurrency(electricityCost, useBn)}
+                  </div>
                 </div>
-                <span className="text-[10px] text-slate-500 font-mono">
-                  দর: {formatCurrency(rate, useBn)} / ইউনিট
-                </span>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  ডাইনিং সাবমিটার ভাগ
+                <label className="flex items-center justify-between text-xs font-semibold text-slate-700 mb-1">
+                  <span>ডাইনিং ভাগ</span>
+                  <span className="inline-flex items-center gap-1 text-[10px] font-normal text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={manualSharedEnabled}
+                      onChange={(e) => {
+                        const c = e.target.checked;
+                        setManualSharedEnabled(c);
+                        if (c) setManualSharedValue(sharedElectricity);
+                      }}
+                      className="accent-amber-600"
+                    />
+                    ম্যানুয়াল
+                  </span>
                 </label>
-                <div className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg font-mono font-bold text-amber-700">
-                  {formatCurrency(sharedElectricity, useBn)}
-                </div>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  disabled={!manualSharedEnabled}
+                  value={manualSharedEnabled ? manualSharedValue : sharedElectricity}
+                  onChange={(e) => setManualSharedValue(parseFloat(e.target.value) || 0)}
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg font-mono font-bold text-amber-800 disabled:bg-amber-50/40"
+                />
                 <span className="text-[10px] text-slate-500">
-                  {roomSharedMeta.count > 0
-                    ? `${roomSharedMeta.count}টি ডাইনিং মিটারের অংশ`
+                  {manualSharedEnabled
+                    ? 'ম্যানুয়াল মান সক্রিয়'
+                    : roomSharedMeta.count > 0
+                    ? `${roomSharedMeta.count}টি ডাইনিং মিটার থেকে অটো`
                     : 'এই মাসে ডাইনিং রিডিং নেই'}
                 </span>
               </div>

@@ -4,6 +4,7 @@ import {
   BillRecord,
   BuildingWorkspace,
   ComplaintRecord,
+  CustomDiningGroup,
   JointMeterRecord,
   Room,
   PaymentRecord,
@@ -38,6 +39,12 @@ import {
   setActiveWorkspaceId,
   updateWorkspaceMeta,
 } from './utils/workspaceStore';
+import {
+  buildUpdatedCustomDiningGroups,
+  recalculateBillsForSharedChange,
+  syncBillForRoomEdit,
+} from './utils/diningGroups';
+import type { SaveRoomWithBillingOptions } from './components/QuickRoomEditModal';
 import { Header } from './components/Header';
 import { DashboardView } from './components/DashboardView';
 import { OfflineSyncBanner } from './components/OfflineSyncBanner';
@@ -985,22 +992,63 @@ export default function App() {
     });
   };
 
-  // Handler: Save or Update Single Room
-  const handleSaveRoom = (updatedRoom: Room) => {
+  // Handler: Save or Update Single Room (with optional own meter sync & dining meter creation/linking)
+  const handleSaveRoom = (updatedRoom: Room, options?: SaveRoomWithBillingOptions) => {
     commitAndSync(
       (prev) => {
-        const exists = prev.rooms.some((r) => r.id === updatedRoom.id || r.no === updatedRoom.no);
-        let newRooms: Room[];
-        if (exists) {
-          newRooms = prev.rooms.map((r) =>
-            r.id === updatedRoom.id || r.no === updatedRoom.no ? updatedRoom : r
+        let nextRoom: Room = { ...updatedRoom };
+        let nextSettings = prev.settings;
+
+        if (options?.newDiningMeter || options?.assignDiningGroupIndex !== undefined) {
+          const { customDiningGroups, assignedIndex } = buildUpdatedCustomDiningGroups(
+            prev.settings,
+            prev.shared,
+            prev.rooms,
+            options.assignDiningGroupIndex ?? null,
+            updatedRoom.no,
+            options.newDiningMeter
           );
-        } else {
-          newRooms = [...prev.rooms, updatedRoom];
+          nextRoom = { ...nextRoom, diningGroupIndex: assignedIndex };
+          nextSettings = {
+            ...prev.settings,
+            customDiningGroups,
+          };
         }
-        return { ...prev, rooms: newRooms };
+
+        const exists = prev.rooms.some((r) => r.id === nextRoom.id || r.no === nextRoom.no);
+        const newRooms = exists
+          ? prev.rooms.map((r) => (r.id === nextRoom.id || r.no === nextRoom.no ? nextRoom : r))
+          : [...prev.rooms, nextRoom];
+
+        let nextBills = prev.bills;
+        if (options?.syncCurrentMonthBill) {
+          const hasReadingOrWaste =
+            (options.prevReading !== undefined && options.prevReading > 0) ||
+            (options.currReading !== undefined && options.currReading > 0) ||
+            (options.wasteBill !== undefined && options.wasteBill > 0);
+          const synced = syncBillForRoomEdit(
+            prev.bills,
+            nextRoom,
+            prev.shared,
+            selectedMonth,
+            {
+              prev: options.prevReading,
+              now: options.currReading,
+              wasteBill: options.wasteBill,
+              createIfMissing: hasReadingOrWaste,
+            }
+          );
+          nextBills = synced.nextBills;
+        }
+
+        return {
+          ...prev,
+          rooms: newRooms,
+          bills: nextBills,
+          settings: nextSettings,
+        };
       },
-      `রুম ${updatedRoom.no} আপডেট`,
+      `রুম ${updatedRoom.no} ও বিল আপডেট`,
       { type: 'room', room: updatedRoom }
     );
   };
@@ -1164,32 +1212,80 @@ export default function App() {
     showToast('মাস্টার ব্যাকআপ রিস্টোর সম্পন্ন হয়েছে!', 'success');
   };
 
-  // Handler: Save Dining Sub-Meter Record
+  // Handler: Save Dining Sub-Meter Definitions (Create / Edit / Hide-Delete)
+  const handleSaveDiningGroups = (
+    customDiningGroups: CustomDiningGroup[],
+    hiddenDiningGroupIndexes?: number[]
+  ) => {
+    const nextSettings = {
+      ...database.settings,
+      customDiningGroups,
+      hiddenDiningGroupIndexes:
+        hiddenDiningGroupIndexes !== undefined
+          ? hiddenDiningGroupIndexes
+          : database.settings.hiddenDiningGroupIndexes,
+    };
+    commitAndSync(
+      (prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          customDiningGroups,
+          hiddenDiningGroupIndexes:
+            hiddenDiningGroupIndexes !== undefined
+              ? hiddenDiningGroupIndexes
+              : prev.settings.hiddenDiningGroupIndexes,
+        },
+      }),
+      'ডাইনিং মিটার তালিকা আপডেট',
+      { type: 'settings', settings: nextSettings }
+    );
+  };
+
+  // Handler: Save Dining Sub-Meter Record (auto-recalculates affected room bills immediately!)
   const handleSaveShared = (record: JointMeterRecord) => {
+    const oldRec = database.shared.find((s) => s.id === record.id);
+    const affectedRooms = Array.from(
+      new Set([...(oldRec?.rooms || []), ...(record.rooms || [])])
+    );
+
     commitAndSync(
       (prev) => {
         const idx = prev.shared.findIndex((s) => s.id === record.id);
-        let newShared: JointMeterRecord[];
-        if (idx >= 0) {
-          newShared = [...prev.shared];
-          newShared[idx] = record;
-        } else {
-          newShared = [record, ...prev.shared];
-        }
-        return { ...prev, shared: newShared };
+        const newShared =
+          idx >= 0
+            ? prev.shared.map((s, i) => (i === idx ? record : s))
+            : [record, ...prev.shared];
+        const { nextBills } = recalculateBillsForSharedChange(
+          prev.bills,
+          newShared,
+          record.month,
+          affectedRooms
+        );
+        return { ...prev, shared: newShared, bills: nextBills };
       },
-      'ডাইনিং সাবমিটার রিডিং',
+      'ডাইনিং সাবমিটার রিডিং ও বিল আপডেট',
       { type: 'shared', record }
     );
   };
 
-  // Handler: Delete Dining Sub-Meter Record
+  // Handler: Delete Dining Sub-Meter Record (auto-recalculates affected room bills immediately!)
   const handleDeleteShared = (id: string) => {
+    const targetRec = database.shared.find((s) => s.id === id);
     commitAndSync(
-      (prev) => ({
-        ...prev,
-        shared: prev.shared.filter((s) => s.id !== id),
-      }),
+      (prev) => {
+        const nextShared = prev.shared.filter((s) => s.id !== id);
+        if (!targetRec) {
+          return { ...prev, shared: nextShared };
+        }
+        const { nextBills } = recalculateBillsForSharedChange(
+          prev.bills,
+          nextShared,
+          targetRec.month,
+          targetRec.rooms
+        );
+        return { ...prev, shared: nextShared, bills: nextBills };
+      },
       'ডাইনিং মিটার রেকর্ড অপসারিত',
       { type: 'delete-shared', id }
     );
@@ -1480,6 +1576,8 @@ export default function App() {
             <RoomManager
               rooms={database.rooms}
               bills={database.bills}
+              shared={database.shared}
+              selectedMonth={selectedMonth}
               settings={database.settings}
               onSaveRoom={handleSaveRoom}
               onDeleteRoomTenant={handleDeleteRoomTenant}
@@ -1525,11 +1623,13 @@ export default function App() {
         {activeTab === 'shared' && (
           <Suspense fallback={<TabLoadingFallback />}>
             <JointMeterManager
+              rooms={database.rooms}
               shared={database.shared}
               settings={database.settings}
               selectedMonth={selectedMonth}
               onSaveShared={handleSaveShared}
               onDeleteShared={handleDeleteShared}
+              onSaveDiningGroups={handleSaveDiningGroups}
               isOwner={isMainAdmin}
               onOpenAdminPin={handleOpenAdminLogin}
             />
@@ -1576,6 +1676,10 @@ export default function App() {
         {quickEditRoom && isMainAdmin && (
           <QuickRoomEditModal
             room={quickEditRoom}
+            rooms={database.rooms}
+            bills={database.bills}
+            shared={database.shared}
+            selectedMonth={selectedMonth}
             settings={database.settings}
             onSaveRoom={handleSaveRoom}
             onClose={() => setQuickEditRoom(null)}

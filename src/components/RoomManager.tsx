@@ -1,12 +1,26 @@
 import React, { useMemo, useState } from 'react';
-import { Room, BuildingSettings, BillRecord, AuthSession, canViewRoomFinancials } from '../types';
+import {
+  Room,
+  BuildingSettings,
+  BillRecord,
+  JointMeterRecord,
+  AuthSession,
+  canViewRoomFinancials,
+} from '../types';
 import {
   ROOM_FLOOR_MAP,
   FLOORS_LIST,
+  WASTE_BILL_LABEL,
   getFloorNameBn,
   formatCurrency,
   formatNum,
 } from '../constants';
+import {
+  findRoomDiningGroupIndex,
+  getRoomSharedElectricityForMonth,
+  resolveAllDiningGroups,
+} from '../utils/diningGroups';
+import type { SaveRoomWithBillingOptions } from './QuickRoomEditModal';
 import {
   Users,
   Trash2,
@@ -17,13 +31,16 @@ import {
   EyeOff,
   X,
   AlertCircle,
+  Zap,
 } from 'lucide-react';
 
 interface RoomManagerProps {
   rooms: Room[];
   bills: BillRecord[];
+  shared?: JointMeterRecord[];
+  selectedMonth?: string;
   settings: BuildingSettings;
-  onSaveRoom: (room: Room) => void;
+  onSaveRoom: (room: Room, options?: SaveRoomWithBillingOptions) => void;
   onDeleteRoomTenant: (roomId: string) => void;
   onDeleteRoom?: (roomId: string) => void;
   onOpenNewBill: (roomNo: number) => void;
@@ -35,6 +52,8 @@ interface RoomManagerProps {
 export const RoomManager: React.FC<RoomManagerProps> = ({
   rooms,
   bills,
+  shared = [],
+  selectedMonth,
   settings,
   onSaveRoom,
   onDeleteRoomTenant,
@@ -45,6 +64,8 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
   authSession,
 }) => {
   const useBn = settings.useBengaliDigits;
+  const wasteLabel = settings.wasteLabel || WASTE_BILL_LABEL;
+  const activeMonth = selectedMonth || new Date().toISOString().slice(0, 7);
 
   const sortedRooms = useMemo(
     () => [...rooms].sort((a, b) => a.floor - b.floor || a.no - b.no),
@@ -74,6 +95,11 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
 
   const selectedRoomData = rooms.find((r) => r.no === selectedRoomNo);
 
+  const diningGroups = useMemo(
+    () => resolveAllDiningGroups(settings, shared, rooms),
+    [settings, shared, rooms]
+  );
+
   const [newRoomNo, setNewRoomNo] = useState<number>(nextSuggestedRoomNo);
   const [floor, setFloor] = useState<number>(selectedRoomData?.floor || ROOM_FLOOR_MAP[1] || 2);
   const [customFloor, setCustomFloor] = useState<string>('');
@@ -82,6 +108,14 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
   const [phone, setPhone] = useState(selectedRoomData?.phone || '');
   const [rent, setRent] = useState<number>(selectedRoomData?.rent || 0);
   const [rate, setRate] = useState<number>(selectedRoomData?.rate || settings.defaultUnitRate || 12);
+  const [meterNo, setMeterNo] = useState<string>(selectedRoomData?.meterNo || '');
+  const [prevReading, setPrevReading] = useState<number>(selectedRoomData?.defaultPrevReading || 0);
+  const [currReading, setCurrReading] = useState<number>(selectedRoomData?.defaultCurrReading || 0);
+  const [wasteBill, setWasteBill] = useState<number>(selectedRoomData?.defaultWasteBill || 0);
+  const [diningSelect, setDiningSelect] = useState<string>('none');
+  const [newDiningLabel, setNewDiningLabel] = useState<string>('');
+  const [newDiningShareRooms, setNewDiningShareRooms] = useState<number[]>([]);
+  const [syncBillOnSave, setSyncBillOnSave] = useState<boolean>(true);
   const [isOccupied, setIsOccupied] = useState(selectedRoomData ? selectedRoomData.isOccupied : false);
   const [notes, setNotes] = useState(selectedRoomData?.notes || '');
   const [inlineNotice, setInlineNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
@@ -91,6 +125,26 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
   const flash = (text: string, type: 'success' | 'error' = 'success') => {
     setInlineNotice({ text, type });
     setTimeout(() => setInlineNotice(null), 4000);
+  };
+
+  const loadRoomMeterDefaults = (room: Room) => {
+    const existingBill = bills.find(
+      (b) => (b.roomId === room.id || Number(b.roomNo) === Number(room.no)) && b.month === activeMonth
+    );
+    const pastBill = bills
+      .filter((b) => (b.roomId === room.id || Number(b.roomNo) === Number(room.no)) && b.month < activeMonth)
+      .sort((a, b) => b.month.localeCompare(a.month))[0];
+    const pVal = existingBill?.prev ?? room.defaultPrevReading ?? pastBill?.now ?? 0;
+    const cVal = existingBill?.now ?? room.defaultCurrReading ?? pVal;
+    const wVal = existingBill?.other ?? room.defaultWasteBill ?? 0;
+    setMeterNo(room.meterNo || '');
+    setPrevReading(pVal);
+    setCurrReading(cVal);
+    setWasteBill(wVal);
+    const dIdx = findRoomDiningGroupIndex(room, diningGroups);
+    setDiningSelect(dIdx ? String(dIdx) : 'none');
+    setNewDiningLabel('');
+    setNewDiningShareRooms([]);
   };
 
   // Sync form when selected room updates (only when editing existing room)
@@ -108,8 +162,10 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
       setRate(existing.rate ?? settings.defaultUnitRate ?? 12);
       setIsOccupied(existing.isOccupied);
       setNotes(existing.notes || '');
+      loadRoomMeterDefaults(existing);
     }
-  }, [selectedRoomNo, rooms, sortedRooms, settings.defaultUnitRate, isAddingNewRoom]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedRoomNo, rooms, sortedRooms, settings.defaultUnitRate, isAddingNewRoom, activeMonth]);
 
   // Filtering state
   const [filterFloor, setFilterFloor] = useState<number | 'all'>('all');
@@ -129,6 +185,7 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
       setRate(existing.rate ?? settings.defaultUnitRate ?? 12);
       setIsOccupied(existing.isOccupied);
       setNotes(existing.notes || '');
+      loadRoomMeterDefaults(existing);
     } else {
       setEditingId(null);
       setFloor(ROOM_FLOOR_MAP[rNo] || 2);
@@ -137,6 +194,11 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
       setPhone('');
       setRent(0);
       setRate(settings.defaultUnitRate || 12);
+      setMeterNo('');
+      setPrevReading(0);
+      setCurrReading(0);
+      setWasteBill(0);
+      setDiningSelect('none');
       setIsOccupied(false);
       setNotes('');
     }
@@ -156,6 +218,13 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
     setPhone('');
     setRent(0);
     setRate(settings.defaultUnitRate || 12);
+    setMeterNo('');
+    setPrevReading(0);
+    setCurrReading(0);
+    setWasteBill(0);
+    setDiningSelect('none');
+    setNewDiningLabel('');
+    setNewDiningShareRooms([]);
     setIsOccupied(false);
     setNotes('');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -173,8 +242,15 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
     setRate(r.rate);
     setIsOccupied(r.isOccupied);
     setNotes(r.notes || '');
+    loadRoomMeterDefaults(r);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  const formUnits = Math.max(0, Math.round((currReading - prevReading) * 100) / 100);
+  const formOwnElectric = Math.round(formUnits * rate * 100) / 100;
+  const previewRoomNo = isAddingNewRoom ? Number(newRoomNo) || 0 : selectedRoomNo;
+  const formDiningShare = getRoomSharedElectricityForMonth(shared, previewRoomNo, activeMonth).amount;
+  const formTotalPreview = Math.round((rent + formOwnElectric + formDiningShare + wasteBill) * 100) / 100;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -197,10 +273,24 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
       return;
     }
 
+    if (diningSelect === 'create_new' && !newDiningLabel.trim()) {
+      flash('নতুন ডাইনিং মিটারের নাম লিখুন অথবা বিদ্যমান মিটার নির্বাচন করুন।', 'error');
+      return;
+    }
+
     const resolvedFloor =
       customFloor.trim() && Number(customFloor) >= 1
         ? Math.floor(Number(customFloor))
         : Number(floor) || ROOM_FLOOR_MAP[targetRoomNo] || 2;
+
+    const cleanPrev = Math.max(0, Number(prevReading) || 0);
+    const cleanCurr = Math.max(0, Number(currReading) || 0);
+    const cleanWaste = Math.max(0, Number(wasteBill) || 0);
+
+    const assignDiningGroupIndex =
+      diningSelect === 'none' || diningSelect === 'create_new'
+        ? null
+        : Number(diningSelect);
 
     const roomObj: Room = {
       id: isAddingNewRoom ? `room-${targetRoomNo}` : editingId || `room-${targetRoomNo}`,
@@ -210,20 +300,41 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
       phone: phone.trim(),
       rent: Math.max(0, Number(rent) || 0),
       rate: Math.max(0, Number(rate) || 0),
+      meterNo: meterNo.trim() || undefined,
+      defaultPrevReading: cleanPrev,
+      defaultCurrReading: cleanCurr,
+      defaultWasteBill: cleanWaste,
+      diningGroupIndex: assignDiningGroupIndex,
       isOccupied,
       notes: notes.trim(),
     };
 
-    onSaveRoom(roomObj);
+    onSaveRoom(roomObj, {
+      syncCurrentMonthBill: syncBillOnSave,
+      prevReading: cleanPrev,
+      currReading: cleanCurr,
+      wasteBill: cleanWaste,
+      assignDiningGroupIndex,
+      newDiningMeter:
+        diningSelect === 'create_new'
+          ? {
+              label: newDiningLabel.trim(),
+              floor: resolvedFloor,
+              rooms: Array.from(new Set([targetRoomNo, ...newDiningShareRooms])),
+              defaultRate: Math.max(0, Number(rate) || 12),
+            }
+          : undefined,
+    });
+
     if (isAddingNewRoom) {
       setIsAddingNewRoom(false);
       setSelectedRoomNo(targetRoomNo);
       flash(
-        `নতুন রুম ${formatNum(targetRoomNo, useBn)} (${getFloorNameBn(resolvedFloor)}) সফলভাবে যুক্ত হয়েছে!`,
+        `নতুন রুম ${formatNum(targetRoomNo, useBn)} (${getFloorNameBn(resolvedFloor)}) ও মিটার তথ্য যুক্ত হয়েছে!`,
         'success'
       );
     } else {
-      flash(`রুম ${formatNum(targetRoomNo, useBn)}-এর সকল তথ্য সফলভাবে সংরক্ষিত হয়েছে!`, 'success');
+      flash(`রুম ${formatNum(targetRoomNo, useBn)}-এর রুম, মিটার ও বিল তথ্য আপডেট হয়েছে!`, 'success');
     }
   };
 
@@ -389,7 +500,7 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-1">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 মাসিক ঘর ভাড়া (৳ টাকা)
@@ -407,7 +518,7 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                নিজস্ব মিটার প্রতি ইউনিট দর (৳ টাকা)
+                নিজস্ব মিটার ইউনিট দর (৳)
               </label>
               <input
                 type="number"
@@ -422,16 +533,165 @@ export const RoomManager: React.FC<RoomManagerProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
+                {wasteLabel} (৳ ডিফল্ট / চলতি মাস)
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="10"
+                value={wasteBill}
+                onChange={(e) => setWasteBill(parseFloat(e.target.value) || 0)}
+                className="w-full px-3 py-2 text-sm border border-amber-300 bg-amber-50/40 rounded-lg focus:ring-2 focus:ring-amber-500 font-mono font-bold text-amber-900"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
                 মন্তব্য বা পেশা (ঐচ্ছিক)
               </label>
               <input
                 type="text"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="যেমন: পরিবারসহ থাকেন / চাকরিজীবী"
+                placeholder="যেমন: পরিবারসহ / যৌথ ময়লা ৯-১০"
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500"
               />
             </div>
+          </div>
+
+          {/* Own Meter Reading & Dining Meter Assignment */}
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-800">
+              <span className="flex items-center gap-1.5">
+                <Zap className="w-4 h-4 text-amber-500" />
+                নিজস্ব বিদ্যুৎ মিটার ও ডাইনিং সংযোগ ({activeMonth})
+              </span>
+              <span className="font-mono text-blue-800">
+                ব্যবহৃত ইউনিট: {formatNum(formUnits, useBn)} · নিজস্ব বিদ্যুৎ: {formatCurrency(formOwnElectric, useBn)} · মোট বিল: {formatCurrency(formTotalPreview, useBn)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  মিটার নং (ঐচ্ছিক)
+                </label>
+                <input
+                  type="text"
+                  value={meterNo}
+                  onChange={(e) => setMeterNo(e.target.value)}
+                  placeholder="যেমন: M-36"
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg font-mono bg-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  পূর্বের রিডিং
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={prevReading}
+                  onChange={(e) => setPrevReading(parseFloat(e.target.value) || 0)}
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg font-mono bg-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  বর্তমান রিডিং
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={currReading}
+                  onChange={(e) => setCurrReading(parseFloat(e.target.value) || 0)}
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg font-mono bg-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  ডাইনিং মিটার নির্বাচন
+                </label>
+                <select
+                  value={diningSelect}
+                  onChange={(e) => setDiningSelect(e.target.value)}
+                  disabled={!isOwner}
+                  className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg bg-white font-semibold disabled:bg-slate-100"
+                >
+                  <option value="none">কোনো ডাইনিং মিটার নেই</option>
+                  {diningGroups.map((g) => (
+                    <option key={g.index} value={String(g.index)}>
+                      {g.label}
+                    </option>
+                  ))}
+                  <option value="create_new">+ নতুন ডাইনিং মিটার তৈরি করুন</option>
+                </select>
+              </div>
+            </div>
+
+            {diningSelect === 'create_new' && isOwner && (
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg p-3 space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                      নতুন ডাইনিং মিটারের নাম
+                    </label>
+                    <input
+                      type="text"
+                      value={newDiningLabel}
+                      onChange={(e) => setNewDiningLabel(e.target.value)}
+                      placeholder={`যেমন: ${getFloorNameBn(floor)} ডাইনিং সাবমিটার`}
+                      className="w-full px-3 py-1.5 text-xs border border-emerald-300 rounded-lg bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-emerald-900 mb-1">
+                      আরো যে রুমগুলোর সাথে ভাগ হবে (ঐচ্ছিক)
+                    </label>
+                    <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto p-1.5 bg-white border border-emerald-200 rounded-lg">
+                      {sortedRooms.map((rm) => {
+                        const checked = newDiningShareRooms.includes(rm.no);
+                        return (
+                          <button
+                            key={rm.id}
+                            type="button"
+                            onClick={() =>
+                              setNewDiningShareRooms((prev) =>
+                                checked ? prev.filter((n) => n !== rm.no) : [...prev, rm.no]
+                              )
+                            }
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                              checked
+                                ? 'bg-emerald-600 text-white border-emerald-700'
+                                : 'bg-slate-50 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {formatNum(rm.no, useBn)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700 font-semibold cursor-pointer">
+              <input
+                type="checkbox"
+                checked={syncBillOnSave}
+                onChange={(e) => setSyncBillOnSave(e.target.checked)}
+                className="accent-blue-600"
+              />
+              <span>
+                সংরক্ষণ করলে {activeMonth} মাসের বিল, মাস্টার শিট ও রশিদে অটোমেটিক আপডেট হবে
+              </span>
+            </label>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2">

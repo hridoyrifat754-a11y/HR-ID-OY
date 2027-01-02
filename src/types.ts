@@ -1,3 +1,13 @@
+export interface CustomDiningGroup {
+  id: string;
+  index: number;
+  label: string;
+  rooms: number[];
+  floor: number;
+  meterNo?: string;
+  defaultRate?: number;
+}
+
 export interface Room {
   id: string;
   no: number;
@@ -8,6 +18,11 @@ export interface Room {
   rate: number; // Tk per unit for own meter (default 12)
   isOccupied: boolean;
   notes?: string;
+  meterNo?: string;
+  defaultPrevReading?: number;
+  defaultCurrReading?: number;
+  defaultWasteBill?: number;
+  diningGroupIndex?: number | null;
 }
 
 export interface JointMeterRecord {
@@ -22,6 +37,7 @@ export interface JointMeterRecord {
   rate: number;
   amount: number;
   perRoomShare: number;
+  manualShareOverride?: boolean;
   createdAt: string;
 }
 
@@ -64,6 +80,8 @@ export interface BuildingSettings {
   logoDataUrl?: string;
   workspaceId?: string;
   wasteLabel?: string;
+  customDiningGroups?: CustomDiningGroup[];
+  hiddenDiningGroupIndexes?: number[];
 }
 
 export interface PaymentRecord {
