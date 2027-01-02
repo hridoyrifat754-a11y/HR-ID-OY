@@ -4,12 +4,16 @@ import {
   formatCurrency,
   formatNum,
   formatMonthName,
-  FLOOR_NAMES_BN,
+  getFloorNameBn,
   JOINT_GROUPS,
   amountInBengaliWords,
   buildWhatsAppUrl,
   SUPPORT_PHONES_DISPLAY,
+  WASTE_BILL_LABEL,
+  APP_LOGO,
 } from '../constants';
+import { sanitizeSlug } from '../utils/backupSecurity';
+import { getTotalElectricity, getWasteAmount } from '../types';
 import { Printer, X, MessageCircle, Copy, Check, FileText, FileDown, Loader2, Lock, ImageDown, Share2, CheckCircle2 } from 'lucide-react';
 import {
   downloadA4BatchPdf,
@@ -46,6 +50,8 @@ export const BatchPrintModal: React.FC<BatchPrintModalProps> = ({
 
   const useBn = settings.useBengaliDigits;
   const monthDisplay = formatMonthName(selectedMonth, useBn);
+  const wasteLabel = settings.wasteLabel || WASTE_BILL_LABEL;
+  const buildingSlug = sanitizeSlug(settings.buildingName, 'building');
 
   const monthBills = bills
     .filter((b) => b.month === selectedMonth)
@@ -88,9 +94,11 @@ export const BatchPrintModal: React.FC<BatchPrintModalProps> = ({
     );
 
   const buildSingleBillText = (bill: BillRecord) => {
-    const floorName = FLOOR_NAMES_BN[bill.floor] || `${bill.floor} তলা`;
+    const floorName = getFloorNameBn(bill.floor);
     const matchingShared = getMatchingSharedForBill(bill);
     const fallbackGroup = JOINT_GROUPS.find((g) => g.rooms.includes(bill.roomNo));
+    const totalElec = getTotalElectricity(bill);
+    const wasteAmt = getWasteAmount(bill);
     const diningDetails =
       matchingShared.length > 0
         ? matchingShared
@@ -114,7 +122,9 @@ export const BatchPrintModal: React.FC<BatchPrintModalProps> = ({
 ২. নিজস্ব বিদ্যুৎ (${formatNum(bill.units, useBn)} ইউনিট @ ${formatCurrency(bill.rate, useBn)}): ${formatCurrency(bill.electricityCost, useBn)}
    [আগের রিডিং: ${formatNum(bill.prev, useBn)} | বর্তমান: ${formatNum(bill.now, useBn)}]
 ৩. ডাইনিং মিটার ভাগ: ${formatCurrency(bill.sharedElectricity, useBn)}${diningDetails ? `\n${diningDetails}` : ''}
-${bill.other > 0 ? `৪. অন্যান্য (${bill.note || 'চার্জ'}): ${formatCurrency(bill.other, useBn)}\n` : bill.note ? `নোটিশ: ${bill.note}\n` : ''}------------------------------------
+   মোট বিদ্যুৎ বিল (নিজস্ব + ডাইনিং): ${formatCurrency(totalElec, useBn)}
+৪. ${wasteLabel}${bill.note ? ` (${bill.note})` : ''}: ${formatCurrency(wasteAmt, useBn)}
+------------------------------------
 *সর্বমোট বিল: ${formatCurrency(bill.total, useBn)}*
 ------------------------------------
 ধন্যবাদান্তে,
@@ -126,8 +136,10 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
     const header = `*${settings.buildingName} — বিলের রশিদ (${monthDisplay})*\n*${label}*\n================================`;
     const body = subsetBills
       .map((b) => {
-        const fl = FLOOR_NAMES_BN[b.floor] || `${b.floor} তলা`;
+        const fl = getFloorNameBn(b.floor);
         const matchingShared = getMatchingSharedForBill(b);
+        const totalElec = getTotalElectricity(b);
+        const wasteAmt = getWasteAmount(b);
         const sharedHint =
           matchingShared.length > 0
             ? matchingShared
@@ -138,7 +150,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                 .join(' ')
             : '';
         return `🏠 *রুম ${formatNum(b.roomNo, useBn)}* (${fl}) — ${b.tenantName || 'ভাড়াটিয়া'}
-   ভাড়া: ${formatCurrency(b.rent, useBn)} | বিদ্যুৎ: ${formatCurrency(b.electricityCost, useBn)} | ডাইনিং: ${formatCurrency(b.sharedElectricity, useBn)}${sharedHint ? ` ${sharedHint}` : ''}${b.other > 0 ? ` | অন্যান্য: ${formatCurrency(b.other, useBn)}` : ''}
+   ভাড়া: ${formatCurrency(b.rent, useBn)} | নিজস্ব: ${formatCurrency(b.electricityCost, useBn)} | ডাইনিং: ${formatCurrency(b.sharedElectricity, useBn)}${sharedHint ? ` ${sharedHint}` : ''} | মোট বিদ্যুৎ: ${formatCurrency(totalElec, useBn)} | ${wasteLabel}: ${formatCurrency(wasteAmt, useBn)}
    মোট: *${formatCurrency(b.total, useBn)}*`;
       })
       .join('\n--------------------------------\n');
@@ -163,7 +175,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
     try {
       await downloadA4BatchPdf(
         elements,
-        `AlamKhan_Bills_${selectedMonth}_A4_4xA6.pdf`
+        `${buildingSlug}_Bills_${selectedMonth}_A4_4xA6.pdf`
       );
     } catch (err) {
       console.error('A4 Batch PDF export failed:', err);
@@ -205,7 +217,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
         const fixedItem: GalleryImageItem = {
           ...items[0],
           pageNo: pageIdx + 1,
-          filename: `AlamKhan_Bills_${selectedMonth}_Page${pageIdx + 1}_A4_4xA6.jpg`,
+          filename: `${buildingSlug}_Bills_${selectedMonth}_Page${pageIdx + 1}_A4_4xA6.jpg`,
         };
         setGalleryImages((prev) => {
           const others = prev.filter((p) => p.pageNo !== fixedItem.pageNo);
@@ -213,7 +225,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
         });
         await saveOrShareGalleryImage(
           fixedItem,
-          `আলম খান বিল্ডিং - ${monthDisplay} (পৃষ্ঠা ${pageIdx + 1})`
+          `${settings.buildingName} - ${monthDisplay} (পৃষ্ঠা ${pageIdx + 1})`
         );
         setGalleryNotice(
           `A4 পৃষ্ঠা #${formatNum(pageIdx + 1, useBn)} (৪×A6) গ্যালারিতে সেভের জন্য প্রস্তুত!`
@@ -442,7 +454,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                     className="a4-four-grid-page grid grid-cols-1 md:grid-cols-2 gap-3.5 bg-white p-3 rounded-xl border border-slate-200"
                   >
                     {pageBills.map((bill) => {
-                      const floorName = FLOOR_NAMES_BN[bill.floor] || `${bill.floor} তলা`;
+                      const floorName = getFloorNameBn(bill.floor);
                       const singleText = buildSingleBillText(bill);
                       const singleWaUrl = buildWhatsAppUrl(bill.tenantPhone, singleText);
                       const matchingShared = getMatchingSharedForBill(bill);
@@ -494,9 +506,16 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
 
                             {/* Compact A6 Header */}
                             <div className="text-center pb-1.5 border-b border-slate-800">
-                              <h2 className="text-sm font-bold tracking-tight text-slate-900 leading-tight">
-                                {settings.buildingName}
-                              </h2>
+                              <div className="flex items-center justify-center gap-1.5">
+                                <img
+                                  src={settings.logoDataUrl || APP_LOGO}
+                                  alt={settings.buildingName}
+                                  className="w-5 h-5 rounded object-contain border border-slate-200 bg-white"
+                                />
+                                <h2 className="text-sm font-bold tracking-tight text-slate-900 leading-tight">
+                                  {settings.buildingName}
+                                </h2>
+                              </div>
                               <p className="text-[10px] text-slate-600 leading-tight">
                                 {settings.landlordTitle && !settings.landlordTitle.includes('পরিচালক') ? settings.landlordTitle : 'কর্তৃপক্ষ'}: {settings.landlordName} ({settings.landlordPhone || SUPPORT_PHONES_DISPLAY})
                               </p>
@@ -599,17 +618,23 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                                     {formatCurrency(bill.sharedElectricity, useBn)}
                                   </td>
                                 </tr>
-                                {bill.other > 0 && (
-                                  <tr>
-                                    <td className="py-1 px-1.5 font-medium">
-                                      ৪. অন্যান্য ({bill.note || 'চার্জ'})
-                                    </td>
-                                    <td className="py-1 px-1.5 text-center text-slate-500">—</td>
-                                    <td className="py-1 px-1.5 text-right font-mono font-bold tabular-nums">
-                                      {formatCurrency(bill.other, useBn)}
-                                    </td>
-                                  </tr>
-                                )}
+                                <tr className="bg-blue-50/70">
+                                  <td colSpan={2} className="py-1 px-1.5 font-bold text-blue-950">
+                                    মোট বিদ্যুৎ (নিজস্ব + ডাইনিং)
+                                  </td>
+                                  <td className="py-1 px-1.5 text-right font-mono font-bold tabular-nums text-blue-950">
+                                    {formatCurrency(getTotalElectricity(bill), useBn)}
+                                  </td>
+                                </tr>
+                                <tr>
+                                  <td className="py-1 px-1.5 font-medium">
+                                    ৪. {wasteLabel}{bill.note ? ` (${bill.note})` : ''}
+                                  </td>
+                                  <td className="py-1 px-1.5 text-center text-slate-500">—</td>
+                                  <td className="py-1 px-1.5 text-right font-mono font-bold tabular-nums">
+                                    {formatCurrency(getWasteAmount(bill), useBn)}
+                                  </td>
+                                </tr>
                               </tbody>
                               <tfoot>
                                 <tr className="border-t-2 border-slate-800 bg-slate-50 font-bold">

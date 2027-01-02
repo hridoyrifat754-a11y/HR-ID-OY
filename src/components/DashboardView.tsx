@@ -11,7 +11,7 @@ import {
 import {
   ROOM_FLOOR_MAP,
   FLOORS_LIST,
-  FLOOR_NAMES_BN,
+  getFloorNameBn,
   ROOM_UNIT_GROUPS,
   getRoomUnitGroup,
   formatCurrency,
@@ -20,6 +20,7 @@ import {
   HRIDOY_HELP_MESSAGE,
   SUPPORT_PHONES,
   APP_LOGO,
+  WASTE_BILL_LABEL,
 } from '../constants';
 import {
   Building2,
@@ -142,10 +143,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const monthBills = bills.filter((b) => b.month === selectedMonth);
   const monthShared = shared.filter((s) => s.month === selectedMonth);
 
-  // Stats calculation
-  const totalRooms = 35;
+  // Stats calculation (dynamic — no 35-room hard limit)
+  const totalRooms = rooms.length;
   const occupiedRooms = rooms.filter((r) => r.isOccupied).length;
-  const vacantRooms = totalRooms - occupiedRooms;
+  const vacantRooms = Math.max(0, totalRooms - occupiedRooms);
+  const wasteLabel = settings.wasteLabel || WASTE_BILL_LABEL;
+  const dynamicFloors = React.useMemo(() => {
+    const set = new Set<number>(rooms.map((r) => Number(r.floor) || 1));
+    if (set.size === 0) FLOORS_LIST.forEach((f) => set.add(f));
+    return Array.from(set).sort((a, b) => a - b);
+  }, [rooms]);
 
   const totalBilled = monthBills.reduce((acc, b) => acc + b.total, 0);
   const totalCollected = monthBills.reduce((acc, b) => acc + b.paid, 0);
@@ -180,9 +187,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="flex items-start gap-3 sm:gap-4">
           <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-[#f9f9f9] border border-emerald-300/80 overflow-hidden shrink-0 shadow-xs flex items-center justify-center mt-0.5">
             <img
-              src={APP_LOGO}
+              src={settings.logoDataUrl || APP_LOGO}
               alt={settings.buildingName || 'আলম খান বিল্ডিং'}
-              className="w-full h-full object-contain scale-[1.38]"
+              className={`w-full h-full object-contain ${settings.logoDataUrl ? '' : 'scale-[1.38]'}`}
             />
           </div>
           <div className="space-y-1">
@@ -272,7 +279,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               >
                 <div className="min-w-0">
                   <div className="font-bold text-slate-900">
-                    রুম {formatNum(req.roomNo, useBn)} ({FLOOR_NAMES_BN[ROOM_FLOOR_MAP[req.roomNo] || 2]})
+                    রুম {formatNum(req.roomNo, useBn)} ({getFloorNameBn(ROOM_FLOOR_MAP[req.roomNo] || 2)})
                   </div>
                   <div className="text-[11px] text-slate-600 truncate">
                     {req.tenantName} {req.phone ? `· ${req.phone}` : ''}
@@ -318,7 +325,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <h2 className="text-lg sm:text-2xl font-bold flex items-center gap-2.5">
                 <span>রুম নম্বর {formatNum(tenantRoom.no, useBn)}</span>
                 <span className="text-xs px-2.5 py-0.5 bg-blue-600/80 rounded-full font-medium text-blue-100">
-                  {FLOOR_NAMES_BN[tenantRoom.floor]}
+                  {getFloorNameBn(tenantRoom.floor)}
                 </span>
               </h2>
               <p className="text-xs text-slate-300 mt-1 flex items-center gap-2">
@@ -516,7 +523,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 title="সকল রুমের ভাড়া, বিদ্যুৎ দর ও ভাড়াটিয়া একসাথে আপডেট করুন"
               >
                 <SlidersHorizontal className="w-4 h-4" />
-                <span>সকল রুম আপডেট (৩৫)</span>
+                <span>সকল রুম আপডেট ({formatNum(totalRooms, useBn)})</span>
               </button>
               <button
                 onClick={() => onOpenNewBill()}
@@ -560,10 +567,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <button
               onClick={onOpenMonthlyUtilitySheet}
               className="inline-flex items-center gap-1.5 px-3 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors"
-              title="৩৫টি রুমের বিদ্যুৎ ও অন্যান্য চার্জের মাসিক বিল শিট PDF (বাড়ি ভাড়া ব্যতীত)"
+              title={`সকল ${formatNum(totalRooms, useBn)}টি রুমের মাসিক ভাড়া, মোট বিদ্যুৎ ও ${wasteLabel} শিট PDF`}
             >
               <FileSpreadsheet className="w-4 h-4" />
-              <span>৩৫ রুম বিল শিট PDF</span>
+              <span>{formatNum(totalRooms, useBn)} রুম বিল শিট PDF</span>
             </button>
           )}
           {onOpenInstall && (
@@ -626,7 +633,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {formatCurrency(totalBilled, useBn)}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            ভাড়া + বিদ্যুৎ + অন্যান্য
+            ভাড়া + বিদ্যুৎ + {wasteLabel}
           </div>
         </div>
 
@@ -693,7 +700,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               বিল্ডিং ফ্লোর প্ল্যান ও রুম স্ট্যাটাস ({formatMonthName(selectedMonth, useBn)})
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              ২য় থেকে ৭ম তলার ৩৫টি রুমের লাইভ ভাড়া ও বিল অবস্থা। সরাসরি রসিদ বা বিল তৈরি করতে রুমে ক্লিক করুন।
+              সকল তলার {formatNum(totalRooms, useBn)}টি রুমের লাইভ ভাড়া ও বিল অবস্থা। সরাসরি রসিদ বা বিল তৈরি করতে রুমে ক্লিক করুন।
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -703,7 +710,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span>সকল ৩৫ রুম একসাথেই আপডেট</span>
+                <span>সকল {formatNum(totalRooms, useBn)} রুম একসাথেই আপডেট</span>
               </button>
             )}
             <div className="flex items-center gap-3 text-xs text-slate-600">
@@ -769,7 +776,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             {g.label}
                           </span>
                           <span className="text-[9px] text-slate-500">
-                            {FLOOR_NAMES_BN[g.floor]}
+                            {getFloorNameBn(g.floor)}
                           </span>
                         </div>
                         <div className="text-[10px] text-slate-500 truncate mt-0.5">
@@ -803,7 +810,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             {g.label}
                           </span>
                           <span className="text-[9px] text-sky-700 font-semibold">
-                            {FLOOR_NAMES_BN[g.floor]}
+                            {getFloorNameBn(g.floor)}
                           </span>
                         </div>
                         <div className="text-[10px] text-slate-600 truncate mt-0.5">
@@ -817,7 +824,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
 
-          {FLOORS_LIST.map((floor) => {
+          {dynamicFloors.map((floor) => {
             // Find all rooms on this floor
             const floorRooms = rooms
               .filter((r) => r.floor === floor)
@@ -830,7 +837,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className="flex items-center justify-between mb-2.5 px-1">
                   <div className="flex items-center gap-2">
                     <span className="font-bold text-sm text-slate-900">
-                      {FLOOR_NAMES_BN[floor]}
+                      {getFloorNameBn(floor)}
                     </span>
                     <span className="text-xs text-slate-500">
                       ({formatNum(floorRooms.length, useBn)}টি রুম)
@@ -1047,7 +1054,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </div>
                   <div>
                     <div className="text-sm font-bold text-slate-900">
-                      {b.tenantName} <span className="text-xs font-normal text-slate-500">({FLOOR_NAMES_BN[b.floor]})</span>
+                      {b.tenantName} <span className="text-xs font-normal text-slate-500">({getFloorNameBn(b.floor)})</span>
                     </div>
                     <div className="text-xs text-slate-500 font-mono">
                       ফোন: {b.tenantPhone || '—'} · মোট বিল: {formatCurrency(b.total, useBn)} · জমা: {formatCurrency(b.paid, useBn)}

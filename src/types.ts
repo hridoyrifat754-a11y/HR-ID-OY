@@ -61,6 +61,9 @@ export interface BuildingSettings {
   nagadNumber?: string;
   defaultUnitRate: number;
   useBengaliDigits: boolean;
+  logoDataUrl?: string;
+  workspaceId?: string;
+  wasteLabel?: string;
 }
 
 export interface PaymentRecord {
@@ -119,6 +122,79 @@ export interface AppDatabase {
 
 export type UserRole = 'admin' | 'shared_admin' | 'tenant' | 'user' | 'guest';
 
+export type WorkspaceRole = 'developer' | 'owner' | 'viewer';
+
+export interface OwnerCloudConfig {
+  provider: 'local_only' | 'firebase_free' | 'supabase_free';
+  projectId?: string;
+  authDomain?: string;
+  appUrl?: string;
+  note?: string;
+}
+
+export interface BuildingWorkspace {
+  id: string;
+  slug: string;
+  name: string;
+  address: string;
+  helpline: string;
+  ownerName: string;
+  ownerEmail?: string;
+  logoDataUrl?: string;
+  isDefaultPrimary: boolean;
+  roleAccess: WorkspaceRole;
+  cloudConfig?: OwnerCloudConfig;
+  passcodeHash?: string;
+  passcodeSalt?: string;
+  passcodeAlgo?: 'pbkdf2-sha256' | 'sha256-fallback';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EncryptedBackupPayload {
+  cipher: 'AES-GCM';
+  kdf: 'PBKDF2-SHA256';
+  iterations: number;
+  salt: string;
+  iv: string;
+  ciphertext: string;
+}
+
+export type BackupType = 'master' | 'workspace' | 'clean-template';
+
+export interface MasterBackupPayload {
+  primaryWorkspaceId: string;
+  workspaces: BuildingWorkspace[];
+  databasesByWorkspace: Record<string, AppDatabase>;
+}
+
+export interface BackupDeveloperProfile {
+  fullName: string;
+  shortName: string;
+  birthDate: string;
+  phone: string;
+  email: string;
+  facebookUrl: string;
+  tiktokHandle: string;
+  tiktokUrl: string;
+}
+
+export interface BackupEnvelope<TPayload = AppDatabase | MasterBackupPayload> {
+  format: 'hr-hridoy-backup';
+  schemaVersion: 2;
+  developer: 'HRIDOY';
+  developerProfile?: BackupDeveloperProfile;
+  backupType: BackupType;
+  workspaceId: string;
+  workspaceName: string;
+  exportedAt: string;
+  checksumAlgo: 'SHA-256';
+  checksum: string;
+  encrypted: boolean;
+  payload?: TPayload;
+  encryptedPayload?: EncryptedBackupPayload;
+}
+
 export type SharedAdminStatus = 'pending' | 'approved' | 'suspended' | 'revoked';
 
 export interface SharedAdminRecord {
@@ -160,6 +236,57 @@ export interface AuthSession {
   viewerId?: string;
   viewerLabel?: string;
   readOnly?: boolean;
+}
+
+/**
+ * Canonical billing helpers (preserves `other` as the Firestore-safe field name
+ * while surfacing it everywhere as ময়লার বিল / Waste Bill).
+ */
+export function getWasteAmount(bill?: Pick<BillRecord, 'other'> | null): number {
+  const val = Number(bill?.other ?? 0);
+  return Number.isFinite(val) && val > 0 ? val : 0;
+}
+
+export function getTotalElectricity(
+  bill?: Pick<BillRecord, 'electricityCost' | 'sharedElectricity'> | null
+): number {
+  const own = Number(bill?.electricityCost ?? 0);
+  const shared = Number(bill?.sharedElectricity ?? 0);
+  return (Number.isFinite(own) ? own : 0) + (Number.isFinite(shared) ? shared : 0);
+}
+
+export function getBillGrandTotal(
+  bill?: Pick<BillRecord, 'rent' | 'electricityCost' | 'sharedElectricity' | 'other'> | null
+): number {
+  const rent = Number(bill?.rent ?? 0);
+  return (Number.isFinite(rent) ? rent : 0) + getTotalElectricity(bill) + getWasteAmount(bill);
+}
+
+/**
+ * Developer (HRIDOY) master control check.
+ * Maps cleanly onto the authenticated main admin session without breaking existing auth.
+ */
+export function isDeveloperSession(
+  authSession?: AuthSession | null,
+  isOwner?: boolean
+): boolean {
+  return canManageApp(authSession, isOwner);
+}
+
+export function canExportMasterBackup(
+  authSession?: AuthSession | null,
+  isOwner?: boolean
+): boolean {
+  return isDeveloperSession(authSession, isOwner);
+}
+
+export function canManageWorkspace(
+  workspaceRole: WorkspaceRole,
+  authSession?: AuthSession | null,
+  isOwner?: boolean
+): boolean {
+  if (workspaceRole === 'viewer') return false;
+  return canManageApp(authSession, isOwner);
 }
 
 /**

@@ -11,9 +11,10 @@ import {
   Headphones,
   Eye,
   BookOpen,
+  Building2,
 } from 'lucide-react';
 import { AuthSession, canAccessRoomDirectory, canManageApp } from '../types';
-import { APP_NAME, APP_LOGO } from '../constants';
+import { APP_NAME, APP_LOGO, toBnDigits } from '../constants';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
@@ -33,6 +34,10 @@ interface HeaderProps {
   buildingName: string;
   landlordName?: string;
   landlordTitle?: string;
+  logoDataUrl?: string;
+  roomCount?: number;
+  isPrimaryWorkspace?: boolean;
+  onOpenWorkspaces?: () => void;
   isOwner?: boolean;
   isSyncing?: boolean;
 }
@@ -54,11 +59,16 @@ export const Header: React.FC<HeaderProps> = ({
   buildingName,
   landlordName,
   landlordTitle,
+  logoDataUrl,
+  roomCount = 35,
+  isPrimaryWorkspace = true,
+  onOpenWorkspaces,
   isOwner = true,
   isSyncing = false,
 }) => {
   const isMainAdmin = canManageApp(authSession, isOwner);
   const canViewDirectory = canAccessRoomDirectory(authSession, isOwner);
+  const roomCountBn = toBnDigits(roomCount);
   const isSharedAdmin = authSession.isLoggedIn && authSession.role === 'shared_admin';
   return (
     <header className="no-print bg-slate-900 text-white border-b border-slate-800 sticky top-0 z-40">
@@ -71,13 +81,13 @@ export const Header: React.FC<HeaderProps> = ({
         >
           <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-[#f9f9f9] border border-amber-300/70 overflow-hidden shrink-0 shadow-xs flex items-center justify-center">
             <img
-              src={APP_LOGO}
-              alt={APP_NAME}
-              className="w-full h-full object-contain scale-[1.38]"
+              src={logoDataUrl || APP_LOGO}
+              alt={buildingName || APP_NAME}
+              className={`w-full h-full object-contain ${logoDataUrl ? '' : 'scale-[1.38]'}`}
             />
           </div>
           <div className="flex flex-col text-left">
-            <span className="font-sans font-bold text-sm sm:text-base leading-tight">
+            <span className="font-sans font-extrabold text-sm sm:text-base leading-tight tracking-wide">
               {APP_NAME}
             </span>
             <span className="text-[10px] sm:text-[11px] font-normal text-blue-300">
@@ -107,7 +117,7 @@ export const Header: React.FC<HeaderProps> = ({
                 : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
             }`}
           >
-            রুম ও ভাড়াটিয়া (৩৫)
+            রুম ও ভাড়াটিয়া ({roomCountBn})
           </button>
 
           <button
@@ -175,6 +185,22 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Zone 3: Primary action + Auth buttons (Admin/User Login/Logout) */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           
+          {/* Workspace Switcher (Developer / Owner) */}
+          {isMainAdmin && onOpenWorkspaces && (
+            <button
+              onClick={onOpenWorkspaces}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap shrink-0 border ${
+                isPrimaryWorkspace
+                  ? 'text-amber-200 hover:text-white bg-amber-950/70 hover:bg-amber-900 border-amber-500/40'
+                  : 'text-emerald-200 hover:text-white bg-emerald-950/80 hover:bg-emerald-900 border-emerald-400/50'
+              }`}
+              title="মাল্টি-বিল্ডিং ওয়ার্কস্পেস পরিবর্তন বা নতুন মালিক প্রোফাইল তৈরি"
+            >
+              <Building2 className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">বিল্ডিং</span>
+            </button>
+          )}
+
           {/* 24/7 Help & Complaint Button */}
           <button
             onClick={onOpenHelp}
@@ -345,7 +371,7 @@ export const Header: React.FC<HeaderProps> = ({
             )}
             {isSharedAdmin ? (
               <span>
-                <strong>শেয়ার অ্যাডমিন ({authSession.viewerLabel || authSession.name}):</strong> শুধু দর্শন (Read-Only) মোড সক্রিয় — সকল ৩৫টি রুম, বিল, পেমেন্ট ও রসিদ দেখতে পারবেন, কিন্তু কোনো তথ্য পরিবর্তন বা মুছতে পারবেন না।
+                <strong>শেয়ার অ্যাডমিন ({authSession.viewerLabel || authSession.name}):</strong> শুধু দর্শন (Read-Only) মোড সক্রিয় — সকল {roomCountBn}টি রুম, বিল, পেমেন্ট ও রসিদ দেখতে পারবেন, কিন্তু কোনো তথ্য পরিবর্তন বা মুছতে পারবেন না।
               </span>
             ) : authSession.role === 'tenant' && authSession.isLoggedIn ? (
               <span>
@@ -407,7 +433,7 @@ export const Header: React.FC<HeaderProps> = ({
             activeTab === 'rooms' ? 'bg-blue-600 text-white font-bold' : 'text-slate-400'
           }`}
         >
-          রুম (৩৫)
+          রুম ({roomCountBn})
         </button>
         <button
           onClick={() => onTabChange('shared')}
@@ -443,6 +469,15 @@ export const Header: React.FC<HeaderProps> = ({
             }`}
           >
             অ্যাডমিন শেয়ার
+          </button>
+        )}
+        {isMainAdmin && onOpenWorkspaces && (
+          <button
+            onClick={onOpenWorkspaces}
+            className="px-2.5 py-1.5 rounded whitespace-nowrap text-amber-300 font-bold bg-amber-950/60 border border-amber-700/50 flex items-center gap-1"
+          >
+            <Building2 className="w-3 h-3" />
+            <span>বিল্ডিংসমূহ</span>
           </button>
         )}
         {isMainAdmin && (

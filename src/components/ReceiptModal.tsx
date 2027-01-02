@@ -5,11 +5,16 @@ import {
   formatNum,
   formatMonthName,
   amountInBengaliWords,
-  FLOOR_NAMES_BN,
+  getFloorNameBn,
   JOINT_GROUPS,
   buildWhatsAppUrl,
   SUPPORT_PHONES_DISPLAY,
+  WASTE_BILL_LABEL,
+  APP_BRAND_NAME,
+  APP_LOGO,
 } from '../constants';
+import { sanitizeSlug } from '../utils/backupSecurity';
+import { getTotalElectricity, getWasteAmount } from '../types';
 import { Printer, Copy, Check, X, Send, MessageCircle, FileDown, Loader2, ImageDown, Share2 } from 'lucide-react';
 import {
   downloadReceiptPdf,
@@ -51,8 +56,12 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   const paperLabel = isA5 ? 'A5' : 'A6';
 
   const useBn = settings.useBengaliDigits;
-  const floorName = FLOOR_NAMES_BN[bill.floor] || `${bill.floor} তলা`;
+  const floorName = getFloorNameBn(bill.floor);
   const monthDisplay = formatMonthName(bill.month, useBn);
+  const wasteLabel = settings.wasteLabel || WASTE_BILL_LABEL;
+  const wasteAmount = getWasteAmount(bill);
+  const totalElectricity = getTotalElectricity(bill);
+  const buildingSlug = sanitizeSlug(settings.buildingName, 'building');
   const matchingShared = (shared || []).filter(
     (s) => s.month === bill.month && Array.isArray(s.rooms) && s.rooms.includes(bill.roomNo)
   );
@@ -75,7 +84,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     try {
       await downloadReceiptPdf(
         receiptRef.current,
-        `AlamKhan_Room_${bill.roomNo}_${bill.month}_${paperLabel}.pdf`,
+        `${buildingSlug}_Room_${bill.roomNo}_${bill.month}_${paperLabel}.pdf`,
         paperSize
       );
     } catch (e) {
@@ -91,7 +100,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     try {
       const item = await exportA6ReceiptGalleryImage(
         receiptRef.current,
-        `AlamKhan_Room_${bill.roomNo}_${bill.month}_${paperLabel}.jpg`,
+        `${buildingSlug}_Room_${bill.roomNo}_${bill.month}_${paperLabel}.jpg`,
         paperSize
       );
       setSavedGalleryImg(item);
@@ -133,13 +142,15 @@ ${settings.buildingName} · ${settings.buildingAddress}
 ২. নিজস্ব বিদ্যুৎ (${formatNum(bill.units, useBn)} ইউনিট @ ${formatCurrency(bill.rate, useBn)}): ${formatCurrency(bill.electricityCost, useBn)}
    [আগের রিডিং: ${formatNum(bill.prev, useBn)} | বর্তমান: ${formatNum(bill.now, useBn)}]
 ৩. ডাইনিং মিটার ভাগ: ${formatCurrency(bill.sharedElectricity, useBn)}${diningDetails ? `\n${diningDetails}` : ''}
-${bill.other > 0 ? `৪. অন্যান্য (${bill.note || 'সার্ভিস চার্জ'}): ${formatCurrency(bill.other, useBn)}\n` : bill.note ? `নোটিশ: ${bill.note}\n` : ''}
+   মোট বিদ্যুৎ বিল (নিজস্ব + ডাইনিং): ${formatCurrency(totalElectricity, useBn)}
+৪. ${wasteLabel}${bill.note ? ` (${bill.note})` : ''}: ${formatCurrency(wasteAmount, useBn)}
 ------------------------------------
 *সর্বমোট বিল: ${formatCurrency(bill.total, useBn)}*
 ------------------------------------
 ধন্যবাদান্তে,
 ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.includes('পরিচালক') ? settings.landlordTitle : 'কর্তৃপক্ষ'})
-মোবাইল: ${settings.landlordPhone || SUPPORT_PHONES_DISPLAY}`;
+মোবাইল: ${settings.landlordPhone || SUPPORT_PHONES_DISPLAY}
+[${APP_BRAND_NAME}]`;
   };
 
   const tenantPhoneTarget = bill.tenantPhone || room?.phone || '';
@@ -322,14 +333,23 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
           >
             {/* Header */}
             <div className="text-center pb-3 border-b-2 border-black">
-              <h2
-                className={`${
-                  isA5 ? 'text-2xl sm:text-[28px]' : 'text-xl sm:text-2xl'
-                } font-extrabold tracking-tight text-black leading-tight`}
-              >
-                {settings.buildingName}
-              </h2>
-              <p className={`${isA5 ? 'text-sm' : 'text-xs sm:text-[13px]'} font-semibold text-slate-800 mt-1`}>
+              <div className="flex items-center justify-center gap-2 mb-1">
+                <div className="w-9 h-9 rounded-lg border border-slate-300 bg-white overflow-hidden shrink-0 flex items-center justify-center">
+                  <img
+                    src={settings.logoDataUrl || APP_LOGO}
+                    alt={settings.buildingName}
+                    className={`w-full h-full object-contain ${settings.logoDataUrl ? '' : 'scale-[1.35]'}`}
+                  />
+                </div>
+                <h2
+                  className={`${
+                    isA5 ? 'text-2xl sm:text-[28px]' : 'text-xl sm:text-2xl'
+                  } font-extrabold tracking-tight text-black leading-tight`}
+                >
+                  {settings.buildingName}
+                </h2>
+              </div>
+              <p className={`${isA5 ? 'text-sm' : 'text-xs sm:text-[13px]'} font-semibold text-slate-800 mt-0.5`}>
                 {settings.buildingAddress} · মোবাইল: {settings.landlordPhone || SUPPORT_PHONES_DISPLAY}
               </p>
               <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
@@ -505,25 +525,36 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                     {formatCurrency(bill.sharedElectricity, useBn)}
                   </td>
                 </tr>
-                {bill.other > 0 && (
-                  <tr>
-                    <td className="py-2.5 px-2 text-left font-mono font-bold align-top">
-                      {formatNum(4, useBn)}
-                    </td>
-                    <td className="py-2.5 px-2 align-top">
-                      <div className="font-bold text-black">অন্যান্য চার্জ</div>
+                <tr className="bg-blue-50/80 border-y border-blue-300">
+                  <td className="py-1.5 px-2 text-left font-mono font-bold text-blue-900">
+                    —
+                  </td>
+                  <td colSpan={2} className="py-1.5 px-2 font-extrabold text-blue-950">
+                    মোট বিদ্যুৎ বিল (নিজস্ব + ডাইনিং)
+                  </td>
+                  <td className="py-1.5 px-2 text-right font-mono font-extrabold tabular-nums text-blue-950 whitespace-nowrap">
+                    {formatCurrency(totalElectricity, useBn)}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="py-2.5 px-2 text-left font-mono font-bold align-top">
+                    {formatNum(4, useBn)}
+                  </td>
+                  <td className="py-2.5 px-2 align-top">
+                    <div className="font-bold text-black">{wasteLabel}</div>
+                    {bill.note ? (
                       <div className={`${isA5 ? 'text-xs sm:text-[13px]' : 'text-xs'} text-slate-800 font-semibold break-words`}>
-                        {bill.note || 'পরিচ্ছন্নতা / বিবিধ'}
+                        {bill.note}
                       </div>
-                    </td>
-                    <td className="py-2.5 px-2 text-center text-slate-700 font-semibold align-top">
-                      —
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono font-extrabold tabular-nums text-black whitespace-nowrap align-top">
-                      {formatCurrency(bill.other, useBn)}
-                    </td>
-                  </tr>
-                )}
+                    ) : null}
+                  </td>
+                  <td className="py-2.5 px-2 text-center text-slate-700 font-semibold align-top">
+                    —
+                  </td>
+                  <td className="py-2.5 px-2 text-right font-mono font-extrabold tabular-nums text-black whitespace-nowrap align-top">
+                    {formatCurrency(wasteAmount, useBn)}
+                  </td>
+                </tr>
               </tbody>
               <tfoot>
                 <tr className="border-t-2 border-b-2 border-black bg-slate-100">
@@ -616,6 +647,9 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                   {settings.landlordName} ({settings.landlordPhone || SUPPORT_PHONES_DISPLAY})
                 </div>
               </div>
+            </div>
+            <div className="mt-3 text-center text-[9px] text-slate-500 font-medium">
+              {APP_BRAND_NAME} · Developed by HRIDOY
             </div>
           </div>
         </div>

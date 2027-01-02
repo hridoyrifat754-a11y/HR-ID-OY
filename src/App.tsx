@@ -1,6 +1,43 @@
 import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
-import { AppDatabase, BillRecord, ComplaintRecord, JointMeterRecord, Room, PaymentRecord, canManageApp, canAccessRoomDirectory } from './types';
-import { STORAGE_KEY, DEFAULT_SETTINGS, ROOM_FLOOR_MAP, getFreshEmptyDatabase, getFresh35Rooms } from './constants';
+import {
+  AppDatabase,
+  BillRecord,
+  BuildingWorkspace,
+  ComplaintRecord,
+  JointMeterRecord,
+  Room,
+  PaymentRecord,
+  canManageApp,
+  canAccessRoomDirectory,
+} from './types';
+import {
+  APP_BRAND_NAME,
+  DEVELOPER_NAME,
+  DEVELOPER_NAME_BN,
+  DEVELOPER_PROFILE,
+  PRIMARY_WORKSPACE_ID,
+  STORAGE_KEY,
+  DEFAULT_SETTINGS,
+  DEFAULT_PRIMARY_BUILDING_ADDRESS,
+  DEFAULT_PRIMARY_BUILDING_NAME,
+  WASTE_BILL_LABEL,
+  ROOM_FLOOR_MAP,
+  getFreshEmptyDatabase,
+  getFresh35Rooms,
+  toBnDigits,
+} from './constants';
+import {
+  createIsolatedEmptyDatabase,
+  createWorkspace,
+  deleteNonPrimaryWorkspace,
+  getActiveWorkspaceId,
+  listWorkspaces,
+  loadWorkspaceDbAsync,
+  loadWorkspaceDbSync,
+  saveWorkspaceDb,
+  setActiveWorkspaceId,
+  updateWorkspaceMeta,
+} from './utils/workspaceStore';
 import { Header } from './components/Header';
 import { DashboardView } from './components/DashboardView';
 import { OfflineSyncBanner } from './components/OfflineSyncBanner';
@@ -18,6 +55,8 @@ const ReceiptModal = lazy(() => import('./components/ReceiptModal').then((m) => 
 const BatchPrintModal = lazy(() => import('./components/BatchPrintModal').then((m) => ({ default: m.BatchPrintModal })));
 const MonthlyUtilitySheetModal = lazy(() => import('./components/MonthlyUtilitySheetModal').then((m) => ({ default: m.MonthlyUtilitySheetModal })));
 const BackupModal = lazy(() => import('./components/BackupModal').then((m) => ({ default: m.BackupModal })));
+const WorkspaceManagerModal = lazy(() => import('./components/WorkspaceManagerModal').then((m) => ({ default: m.WorkspaceManagerModal })));
+const DeveloperProfileModal = lazy(() => import('./components/DeveloperProfileModal').then((m) => ({ default: m.DeveloperProfileModal })));
 const BulkRoomUpdateModal = lazy(() => import('./components/BulkRoomUpdateModal').then((m) => ({ default: m.BulkRoomUpdateModal })));
 const QuickRoomEditModal = lazy(() => import('./components/QuickRoomEditModal').then((m) => ({ default: m.QuickRoomEditModal })));
 const InstallAppModal = lazy(() => import('./components/InstallAppModal').then((m) => ({ default: m.InstallAppModal })));
@@ -38,7 +77,7 @@ const TabLoadingFallback = () => (
       </div>
       <div className="text-center space-y-1">
         <p className="text-sm font-bold text-slate-900">তথ্য লোড হচ্ছে</p>
-        <p className="text-xs text-slate-500">আলম খান বিল্ডিং · অনুগ্রহ করে একটু অপেক্ষা করুন</p>
+        <p className="text-xs text-slate-500">{APP_BRAND_NAME} · অনুগ্রহ করে একটু অপেক্ষা করুন</p>
       </div>
       <div className="w-full max-w-md pt-2 space-y-2.5" aria-hidden="true">
         <div className="h-2.5 w-3/4 mx-auto rounded-full bg-gradient-to-r from-slate-100 via-emerald-50 to-slate-100 animate-pulse" />
@@ -63,20 +102,51 @@ const ModalLoadingFallback = () => (
       </div>
       <div className="text-center">
         <p className="text-sm font-bold tracking-wide text-amber-100">উইন্ডো চালু হচ্ছে</p>
-        <p className="text-[11px] text-emerald-200/75 mt-0.5">আলম খান বিল্ডিং</p>
+        <p className="text-[11px] text-emerald-200/75 mt-0.5">{APP_BRAND_NAME}</p>
       </div>
     </div>
   </div>
 );
 
-function normalizeStoredDatabase(parsed: any): AppDatabase | null {
-  if (!parsed || !Array.isArray(parsed.rooms) || parsed.rooms.length === 0) return null;
-  const userSettings = parsed.settings || {};
+function normalizeRoomsPreservingExtras(inputRooms: Room[], isPrimary: boolean): Room[] {
+  const safeInput = Array.isArray(inputRooms) ? inputRooms : [];
+  if (!isPrimary) {
+    return [...safeInput]
+      .map((r) => ({
+        ...r,
+        no: Number(r.no) || 1,
+        floor: Number(r.floor) || 1,
+        rent: Number(r.rent) || 0,
+        rate: Number(r.rate) || 12,
+      }))
+      .sort((a, b) => a.floor - b.floor || a.no - b.no);
+  }
+
   const baseRooms = getFresh35Rooms();
-  const normalizedRooms = baseRooms.map((base) => {
-    const found = parsed.rooms.find((r: Room) => Number(r.no) === base.no);
-    return found ? { ...base, ...found, floor: ROOM_FLOOR_MAP[base.no] || found.floor } : base;
+  const baseNoSet = new Set(baseRooms.map((b) => b.no));
+  const normalizedBase = baseRooms.map((base) => {
+    const found = safeInput.find((r) => Number(r.no) === base.no);
+    return found ? { ...base, ...found, floor: Number(found.floor) || ROOM_FLOOR_MAP[base.no] || 2 } : base;
   });
+  const extraRooms = safeInput
+    .filter((r) => !baseNoSet.has(Number(r.no)))
+    .map((r) => ({
+      ...r,
+      no: Number(r.no) || 36,
+      floor: Number(r.floor) || ROOM_FLOOR_MAP[Number(r.no)] || 8,
+      rent: Number(r.rent) || 0,
+      rate: Number(r.rate) || 12,
+    }))
+    .sort((a, b) => a.floor - b.floor || a.no - b.no);
+
+  return [...normalizedBase, ...extraRooms];
+}
+
+function normalizeStoredDatabase(parsed: any, isPrimary = true): AppDatabase | null {
+  if (!parsed || !Array.isArray(parsed.rooms)) return null;
+  if (isPrimary && parsed.rooms.length === 0) return null;
+  const userSettings = parsed.settings || {};
+  const normalizedRooms = normalizeRoomsPreservingExtras(parsed.rooms, isPrimary);
   return {
     rooms: normalizedRooms,
     shared: parsed.shared || [],
@@ -85,33 +155,50 @@ function normalizeStoredDatabase(parsed: any): AppDatabase | null {
     loginApprovals: parsed.loginApprovals || [],
     complaints: parsed.complaints || [],
     lastUpdated: parsed.lastUpdated,
-    settings: {
-      ...DEFAULT_SETTINGS,
-      ...userSettings,
-      landlordName: 'হৃদয়',
-      landlordTitle:
-        userSettings.landlordTitle && !String(userSettings.landlordTitle).includes('পরিচালক')
-          ? userSettings.landlordTitle
-          : 'কর্তৃপক্ষ',
-      landlordPhone:
-        !userSettings.landlordPhone || userSettings.landlordPhone === '০১৭১১-০০০০০০'
-          ? '01939022271 / 09638194963'
-          : userSettings.landlordPhone,
-      buildingName:
-        userSettings.buildingName &&
-        userSettings.buildingName !== '৩৫ রুম বাড়ি (হৃদয়)' &&
-        userSettings.buildingName !== '৩৫ রুম বাড়ি হিসাব'
-          ? userSettings.buildingName
-          : 'আলম খান বিল্ডিং',
-    },
+    settings: isPrimary
+      ? {
+          ...DEFAULT_SETTINGS,
+          ...userSettings,
+          workspaceId: PRIMARY_WORKSPACE_ID,
+          wasteLabel: userSettings.wasteLabel || WASTE_BILL_LABEL,
+          buildingAddress: userSettings.buildingAddress || DEFAULT_PRIMARY_BUILDING_ADDRESS,
+          landlordName: userSettings.landlordName || DEVELOPER_NAME_BN,
+          landlordTitle:
+            userSettings.landlordTitle && !String(userSettings.landlordTitle).includes('পরিচালক')
+              ? userSettings.landlordTitle
+              : 'কর্তৃপক্ষ',
+          landlordPhone:
+            !userSettings.landlordPhone || userSettings.landlordPhone === '০১৭১১-০০০০০০'
+              ? '01939022271 / 09638194963'
+              : userSettings.landlordPhone,
+          buildingName:
+            userSettings.buildingName &&
+            userSettings.buildingName !== '৩৫ রুম বাড়ি (হৃদয়)' &&
+            userSettings.buildingName !== '৩৫ রুম বাড়ি হিসাব'
+              ? userSettings.buildingName
+              : DEFAULT_PRIMARY_BUILDING_NAME,
+        }
+      : {
+          ...DEFAULT_SETTINGS,
+          ...userSettings,
+          wasteLabel: userSettings.wasteLabel || WASTE_BILL_LABEL,
+          buildingName: userSettings.buildingName || APP_BRAND_NAME,
+          buildingAddress: userSettings.buildingAddress || '',
+          landlordName: userSettings.landlordName || 'মালিক',
+          landlordTitle: userSettings.landlordTitle || 'কর্তৃপক্ষ',
+        },
   };
 }
 
 function loadStoredPermanentDatabase(): AppDatabase | null {
   try {
+    const wsDb = loadWorkspaceDbSync(PRIMARY_WORKSPACE_ID);
+    if (wsDb) {
+      return normalizeStoredDatabase(wsDb, true);
+    }
     const stored = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('alam_khan_permanent_db');
     if (stored) {
-      return normalizeStoredDatabase(JSON.parse(stored));
+      return normalizeStoredDatabase(JSON.parse(stored), true);
     }
   } catch (e) {
     console.error('Failed to parse stored data:', e);
@@ -198,10 +285,35 @@ export default function App() {
   const isMainAdmin = canManageApp(authSession, isOwner);
   const canViewDirectory = canAccessRoomDirectory(authSession, isOwner);
 
+  // Multi-Building / Multi-Owner Workspace State (strictly isolated storage)
+  const [workspaces, setWorkspaces] = useState<BuildingWorkspace[]>(() => listWorkspaces());
+  const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<string>(() => {
+    const storedActive = getActiveWorkspaceId();
+    return storedActive || PRIMARY_WORKSPACE_ID;
+  });
+  const activeWorkspace =
+    workspaces.find((w) => w.id === activeWorkspaceId) || workspaces[0];
+  const isPrimaryWorkspace = activeWorkspaceId === PRIMARY_WORKSPACE_ID;
+  const isPrimaryWorkspaceRef = useRef<boolean>(isPrimaryWorkspace);
+  useEffect(() => {
+    isPrimaryWorkspaceRef.current = isPrimaryWorkspace;
+  }, [isPrimaryWorkspace]);
+
   // Load persisted database on boot ONLY for authenticated Main Admin or Tenant sessions (Guest & Shared Admin fetch strictly from server)
   const [database, setDatabase] = useState<AppDatabase>(() => {
     if (!authSession.isLoggedIn || (authSession.role !== 'admin' && authSession.role !== 'tenant')) {
       return getFreshEmptyDatabase();
+    }
+    const bootWsId = getActiveWorkspaceId();
+    if (authSession.role === 'admin' && bootWsId !== PRIMARY_WORKSPACE_ID) {
+      const wsDb = loadWorkspaceDbSync(bootWsId);
+      const wsMeta = listWorkspaces().find((w) => w.id === bootWsId);
+      if (wsDb) {
+        return normalizeStoredDatabase(wsDb, false) || getFreshEmptyDatabase();
+      }
+      if (wsMeta) {
+        return createIsolatedEmptyDatabase(wsMeta, 10, 2, 12);
+      }
     }
     const storedDb = loadStoredPermanentDatabase();
     if (!storedDb) return getFreshEmptyDatabase();
@@ -250,6 +362,8 @@ export default function App() {
   const [showBatchPrint, setShowBatchPrint] = useState(false);
   const [showMonthlyUtilitySheet, setShowMonthlyUtilitySheet] = useState(false);
   const [showSettingsBackup, setShowSettingsBackup] = useState(false);
+  const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
+  const [showDeveloperModal, setShowDeveloperModal] = useState(false);
   const [defaultBillingRoomNo, setDefaultBillingRoomNo] = useState<number | undefined>(undefined);
   const [showBulkRoomModal, setShowBulkRoomModal] = useState(false);
   const [targetBulkRoomNo, setTargetBulkRoomNo] = useState<number | undefined>(undefined);
@@ -415,7 +529,8 @@ export default function App() {
       );
 
       const baseRooms = getFresh35Rooms();
-      const mergedRooms = baseRooms.map((base) => {
+      const baseNoSet = new Set(baseRooms.map((b) => b.no));
+      const mergedBaseRooms = baseRooms.map((base) => {
         const currRoom = current.rooms.find((r) => r.no === base.no || r.id === base.id) || base;
         const remoteRoom = remote.rooms.find((r) => r.no === base.no || r.id === base.id);
         if (!remoteRoom) return currRoom;
@@ -485,6 +600,25 @@ export default function App() {
           rate: currRoom.rate || remoteRoom.rate,
         };
       });
+
+      // Preserve all dynamic extra rooms (36+ or custom IDs) so they are never wiped during merge
+      const extraRoomMap = new Map<number, Room>();
+      current.rooms
+        .filter((r) => !baseNoSet.has(Number(r.no)))
+        .forEach((r) => extraRoomMap.set(Number(r.no), r));
+      remote.rooms
+        .filter((r) => !baseNoSet.has(Number(r.no)))
+        .forEach((r) => {
+          const no = Number(r.no);
+          const existing = extraRoomMap.get(no);
+          if (!existing || remoteIsNewer) {
+            extraRoomMap.set(no, { ...existing, ...r });
+          }
+        });
+      const mergedRooms = [
+        ...mergedBaseRooms,
+        ...Array.from(extraRoomMap.values()).sort((a, b) => a.floor - b.floor || a.no - b.no),
+      ];
 
       const billMap = new Map<string, BillRecord>();
       if (authoritativeRemote) {
@@ -567,9 +701,10 @@ export default function App() {
     []
   );
 
-  // Instant Real-Time SSE Broadcast Applier
+  // Instant Real-Time SSE Broadcast Applier (PRIMARY Alam Khan workspace only!)
   const applyRemoteDatabaseUpdate = useCallback(
     (remoteDb: AppDatabase) => {
+      if (!isPrimaryWorkspaceRef.current) return;
       if (authSession.role === 'tenant' && authSession.roomNo) {
         const scoped = sanitizeDbForTenantView(remoteDb, authSession.roomNo);
         setDatabase(scoped);
@@ -578,11 +713,7 @@ export default function App() {
       setDatabase((prev) => {
         const merged = mergeDatabaseSafely(prev, remoteDb, true);
         if (isMainAdmin) {
-          try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-            localStorage.setItem('alam_khan_permanent_db', JSON.stringify(merged));
-            localStorage.setItem('alam_khan_permanent_rooms', JSON.stringify(merged.rooms));
-          } catch {}
+          saveWorkspaceDb(PRIMARY_WORKSPACE_ID, merged);
         }
         return merged;
       });
@@ -590,16 +721,31 @@ export default function App() {
     [mergeDatabaseSafely, isMainAdmin, authSession.role, authSession.roomNo]
   );
 
-  // Instant Real-Time Firestore Snapshot Applier (Admin & Approved Tenant)
+  // Instant Real-Time Firestore Snapshot Applier (Admin & Approved Tenant, PRIMARY workspace only!)
   const applyPartialFirestoreUpdate = useCallback(
     (partial: Partial<AppDatabase>) => {
+      if (!isPrimaryWorkspaceRef.current) return;
       setDatabase((prev) => {
-        const baseRooms = getFresh35Rooms();
         const nextRooms = partial.rooms
-          ? baseRooms.map((base) => {
-              const found = partial.rooms!.find((r) => Number(r.no) === base.no);
-              return found ? { ...base, ...found, floor: Number(found.floor) || ROOM_FLOOR_MAP[base.no] || 2 } : base;
-            })
+          ? (() => {
+              const baseRooms = getFresh35Rooms();
+              const baseNoSet = new Set(baseRooms.map((b) => b.no));
+              const mergedBase = baseRooms.map((base) => {
+                const found = partial.rooms!.find((r) => Number(r.no) === base.no);
+                return found ? { ...base, ...found, floor: Number(found.floor) || ROOM_FLOOR_MAP[base.no] || 2 } : base;
+              });
+              const extraMap = new Map<number, Room>();
+              prev.rooms
+                .filter((r) => !baseNoSet.has(Number(r.no)))
+                .forEach((r) => extraMap.set(Number(r.no), r));
+              partial.rooms
+                .filter((r) => !baseNoSet.has(Number(r.no)))
+                .forEach((r) => extraMap.set(Number(r.no), r));
+              return [
+                ...mergedBase,
+                ...Array.from(extraMap.values()).sort((a, b) => a.floor - b.floor || a.no - b.no),
+              ];
+            })()
           : prev.rooms;
 
         const nextDb: AppDatabase = {
@@ -627,11 +773,7 @@ export default function App() {
             : nextDb;
 
         if (isMainAdmin) {
-          try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(finalDb));
-            localStorage.setItem('alam_khan_permanent_db', JSON.stringify(finalDb));
-            localStorage.setItem('alam_khan_permanent_rooms', JSON.stringify(finalDb.rooms));
-          } catch {}
+          saveWorkspaceDb(PRIMARY_WORKSPACE_ID, finalDb);
         }
 
         return finalDb;
@@ -662,6 +804,22 @@ export default function App() {
   // Immediately restore saved local database when Admin or Tenant logs in (handles static hosting/APK/offline smoothly)
   useEffect(() => {
     if (!authSession.isLoggedIn) return;
+    if (authSession.role === 'admin' && !isPrimaryWorkspace) {
+      let active = true;
+      loadWorkspaceDbAsync(activeWorkspaceId).then((wsDb) => {
+        if (!active) return;
+        const normalized = wsDb ? normalizeStoredDatabase(wsDb, false) : null;
+        if (normalized) {
+          setDatabase(normalized);
+        } else if (activeWorkspace) {
+          setDatabase(createIsolatedEmptyDatabase(activeWorkspace, 10, 2, 12));
+        }
+      });
+      return () => {
+        active = false;
+      };
+    }
+
     const storedDb = loadStoredPermanentDatabase();
     if (!storedDb) return;
 
@@ -671,14 +829,15 @@ export default function App() {
       const scoped = sanitizeDbForTenantView(storedDb, authSession.roomNo);
       setDatabase((prev) => mergeDatabaseSafely(prev, scoped, false));
     }
-  }, [authSession.isLoggedIn, authSession.role, authSession.roomNo, mergeDatabaseSafely]);
+  }, [authSession.isLoggedIn, authSession.role, authSession.roomNo, isPrimaryWorkspace, activeWorkspaceId, activeWorkspace, mergeDatabaseSafely]);
 
-  // Initial server fetch on mount / login (authoritative merge + push local if main admin and server empty)
+  // Initial server fetch on mount / login (PRIMARY Alam Khan Building workspace only!)
   useEffect(() => {
+    if (!isPrimaryWorkspace) return;
     let isMounted = true;
     lastForegroundSyncRef.current = Date.now();
     fetchLatestDatabase().then((cloudDb) => {
-      if (isMounted && cloudDb) {
+      if (isMounted && cloudDb && isPrimaryWorkspaceRef.current) {
         if (authSession.role === 'tenant' && authSession.roomNo) {
           setDatabase(sanitizeDbForTenantView(cloudDb, authSession.roomNo));
           return;
@@ -690,11 +849,7 @@ export default function App() {
         setDatabase((prev) => {
           const merged = mergeDatabaseSafely(prev, cloudDb, true);
           if (isMainAdmin) {
-            try {
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-              localStorage.setItem('alam_khan_permanent_db', JSON.stringify(merged));
-              localStorage.setItem('alam_khan_permanent_rooms', JSON.stringify(merged.rooms));
-            } catch {}
+            saveWorkspaceDb(PRIMARY_WORKSPACE_ID, merged);
           }
 
           const localHasNames = prev.rooms.some((r) => r.name && r.name.trim());
@@ -710,16 +865,18 @@ export default function App() {
     return () => {
       isMounted = false;
     };
-  }, [fetchLatestDatabase, mergeDatabaseSafely, saveDatabaseOnline, isMainAdmin, authSession.isLoggedIn, authSession.role, authSession.roomNo]);
+  }, [fetchLatestDatabase, mergeDatabaseSafely, saveDatabaseOnline, isMainAdmin, isPrimaryWorkspace, authSession.isLoggedIn, authSession.role, authSession.roomNo]);
 
-  // Sync on app foreground / focus / network reconnect
+  // Sync on app foreground / focus / network reconnect (PRIMARY workspace only!)
   useEffect(() => {
+    if (!isPrimaryWorkspace) return;
     const syncNow = (force = false) => {
+      if (!isPrimaryWorkspaceRef.current) return;
       const nowMs = Date.now();
       if (!force && nowMs - lastForegroundSyncRef.current < 8000) return;
       lastForegroundSyncRef.current = nowMs;
       fetchLatestDatabase().then((cloudDb) => {
-        if (cloudDb && cloudDb.rooms && cloudDb.rooms.length > 0) {
+        if (isPrimaryWorkspaceRef.current && cloudDb && cloudDb.rooms && cloudDb.rooms.length > 0) {
           applyRemoteDatabaseUpdate(cloudDb);
         }
       });
@@ -744,24 +901,18 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibility);
       clearInterval(interval);
     };
-  }, [fetchLatestDatabase, applyRemoteDatabaseUpdate]);
+  }, [fetchLatestDatabase, applyRemoteDatabaseUpdate, isPrimaryWorkspace]);
 
-  // Save full local backup ONLY during Main Admin session (never let shared_admin/tenant/guest view overwrite full backup)
+  // Save full local/IndexedDB backup scoped strictly to the ACTIVE workspace during Main Admin session
   useEffect(() => {
     if (!isMainAdmin) {
       return;
     }
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(database));
-      localStorage.setItem('alam_khan_permanent_db', JSON.stringify(database));
-      localStorage.setItem('alam_khan_permanent_rooms', JSON.stringify(database.rooms));
-    } catch (e) {
-      console.error('Failed to save to localStorage:', e);
-    }
-  }, [database, isMainAdmin]);
+    saveWorkspaceDb(activeWorkspaceId, database);
+  }, [database, isMainAdmin, activeWorkspaceId]);
 
   // Helper to commit changes locally and push to Firebase Firestore (+ optional Express mirror)
-  // GUARANTEE: ONLY Main Admin updates propagate immediately & permanently!
+  // GUARANTEE: Non-primary workspaces NEVER touch Alam Khan Building's Firestore collections!
   const commitAndSync = async (
     updater: (prev: AppDatabase) => AppDatabase,
     actionName?: string,
@@ -775,23 +926,55 @@ export default function App() {
     const baseNext = updater(database);
     const nextDb: AppDatabase = {
       ...baseNext,
+      settings: {
+        ...baseNext.settings,
+        workspaceId: activeWorkspaceId,
+      },
       lastUpdated: new Date().toISOString(),
     };
 
-    // 1. Synchronously update state
+    // 1. Synchronously update React state
     setDatabase(nextDb);
 
-    // 2. Synchronously write to localStorage backup keys ONLY for authenticated Main Admin
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextDb));
-      localStorage.setItem('alam_khan_permanent_db', JSON.stringify(nextDb));
-      localStorage.setItem('alam_khan_permanent_rooms', JSON.stringify(nextDb.rooms));
-    } catch (e) {
-      console.error('LocalStorage write error:', e);
+    // 2. Persist strictly in active workspace (IndexedDB + workspace-scoped localStorage; legacy mirror ONLY if primary)
+    saveWorkspaceDb(activeWorkspaceId, nextDb);
+
+    // 3. Strict multi-building isolation: never push non-primary workspace data into Alam Khan Firestore
+    if (!isPrimaryWorkspace) {
+      if (actionName) {
+        showToast(`${actionName} (${activeWorkspace?.name || 'নতুন বিল্ডিং'}) লোকালে সংরক্ষিত হয়েছে!`, 'success');
+      }
+      return;
     }
 
-    // 3. Asynchronously push to Firestore (+ Express mirror if available)
-    saveDatabaseOnline(nextDb, { allowFullRoomUpdate: true, granularity }).then((res) => {
+    // 4. Guard against Firestore roomNo <= 35 rule for newly added 36+ rooms
+    const touchesExtraRoom =
+      (granularity?.type === 'room' && Number(granularity.room.no) > 35) ||
+      (granularity?.type === 'bill' && Number(granularity.bill.roomNo) > 35);
+
+    if (touchesExtraRoom) {
+      showToast(
+        `${actionName || 'তথ্য'} নিরাপদে এই ডিভাইসে (IndexedDB) সংরক্ষিত হয়েছে। রুম ৩৬+ JSON ব্যাকআপেও থাকবে!`,
+        'info'
+      );
+      return;
+    }
+
+    const safeGranularity =
+      granularity?.type === 'rooms'
+        ? { type: 'rooms' as const, rooms: granularity.rooms.filter((r) => Number(r.no) >= 1 && Number(r.no) <= 35) }
+        : granularity?.type === 'bills'
+        ? { type: 'bills' as const, bills: granularity.bills.filter((b) => Number(b.roomNo) >= 1 && Number(b.roomNo) <= 35) }
+        : granularity;
+
+    const cloudSafeDb: AppDatabase = {
+      ...nextDb,
+      rooms: nextDb.rooms.filter((r) => Number(r.no) >= 1 && Number(r.no) <= 35),
+      bills: nextDb.bills.filter((b) => Number(b.roomNo) >= 1 && Number(b.roomNo) <= 35),
+    };
+
+    // 5. Asynchronously push primary workspace (rooms 1-35) to Firestore (+ Express mirror if available)
+    saveDatabaseOnline(cloudSafeDb, { allowFullRoomUpdate: true, granularity: safeGranularity }).then((res) => {
       if (res.success) {
         if (actionName) {
           showToast(`${actionName} সংরক্ষিত হয়েছে!`, 'success');
@@ -852,6 +1035,133 @@ export default function App() {
       room ? `রুম ${room.no} এর ভাড়াটিয়া তথ্য অপসারণ` : 'ভাড়াটিয়া তথ্য অপসারিত',
       clearedRoom ? { type: 'room', room: clearedRoom } : undefined
     );
+  };
+
+  // Handler: Permanently Delete Room Entry (preserves existing historical bills)
+  const handleDeleteRoom = (roomId: string) => {
+    if (!isMainAdmin) {
+      showToast('শুধুমাত্র অ্যাডমিন রুম ডিলিট করতে পারবেন।', 'error');
+      return;
+    }
+    const target = database.rooms.find((r) => r.id === roomId);
+    if (!target) return;
+    if (database.rooms.length <= 1) {
+      showToast('বিল্ডিংয়ে কমপক্ষে ১টি রুম থাকতে হবে।', 'error');
+      return;
+    }
+    const nextDb: AppDatabase = {
+      ...database,
+      rooms: database.rooms.filter((r) => r.id !== roomId),
+      lastUpdated: new Date().toISOString(),
+    };
+    setDatabase(nextDb);
+    saveWorkspaceDb(activeWorkspaceId, nextDb);
+    showToast(
+      `রুম ${target.no} তালিকা থেকে সরানো হয়েছে (পুরোনো বিল হিস্ট্রি সংরক্ষিত আছে)।`,
+      'info'
+    );
+  };
+
+  // Handlers: Multi-Building / Multi-Owner Workspace Isolation
+  const handleSwitchWorkspace = async (workspaceId: string) => {
+    if (!isMainAdmin) {
+      showToast('ওয়ার্কস্পেস পরিবর্তনের জন্য অ্যাডমিন লগইন প্রয়োজন।', 'error');
+      return;
+    }
+    const targetWs = workspaces.find((w) => w.id === workspaceId);
+    if (!targetWs) return;
+
+    setActiveWorkspaceId(workspaceId);
+    setActiveWorkspaceIdState(workspaceId);
+
+    const isTargetPrimary = workspaceId === PRIMARY_WORKSPACE_ID;
+    const loaded = await loadWorkspaceDbAsync(workspaceId);
+    const normalized = loaded ? normalizeStoredDatabase(loaded, isTargetPrimary) : null;
+    if (normalized) {
+      setDatabase(normalized);
+    } else if (isTargetPrimary) {
+      setDatabase(loadStoredPermanentDatabase() || getFreshEmptyDatabase());
+    } else {
+      setDatabase(createIsolatedEmptyDatabase(targetWs, 10, 2, 12));
+    }
+    setActiveTab('dashboard');
+    setShowWorkspaceModal(false);
+    showToast(`সক্রিয় বিল্ডিং: ${targetWs.name}`, 'success');
+  };
+
+  const handleCreateWorkspace = async (input: Parameters<typeof createWorkspace>[0]) => {
+    const { workspace, database: freshDb } = await createWorkspace(input);
+    setWorkspaces(listWorkspaces());
+    setActiveWorkspaceId(workspace.id);
+    setActiveWorkspaceIdState(workspace.id);
+    setDatabase(freshDb);
+    setActiveTab('dashboard');
+    setShowWorkspaceModal(false);
+    showToast(`নতুন আইসোলেটেড বিল্ডিং "${workspace.name}" তৈরি হয়েছে (০ পুরোনো ডেটা)!`, 'success');
+  };
+
+  const handleUpdateWorkspace = async (
+    workspaceId: string,
+    patch: Parameters<typeof updateWorkspaceMeta>[1]
+  ) => {
+    const updated = await updateWorkspaceMeta(workspaceId, patch);
+    setWorkspaces(listWorkspaces());
+    if (workspaceId === activeWorkspaceId) {
+      setDatabase((prev) => {
+        const nextDb: AppDatabase = {
+          ...prev,
+          settings: {
+            ...prev.settings,
+            workspaceId: updated.id,
+            buildingName: updated.name,
+            buildingAddress: updated.address,
+            landlordPhone: updated.helpline || prev.settings.landlordPhone,
+            landlordName: updated.ownerName || prev.settings.landlordName,
+            logoDataUrl: updated.logoDataUrl,
+          },
+          lastUpdated: new Date().toISOString(),
+        };
+        saveWorkspaceDb(updated.id, nextDb);
+        return nextDb;
+      });
+    }
+    showToast(`"${updated.name}" প্রোফাইল আপডেট হয়েছে!`, 'success');
+  };
+
+  const handleDeleteWorkspace = async (workspaceId: string) => {
+    await deleteNonPrimaryWorkspace(workspaceId);
+    const updatedList = listWorkspaces();
+    setWorkspaces(updatedList);
+    if (workspaceId === activeWorkspaceId) {
+      await handleSwitchWorkspace(PRIMARY_WORKSPACE_ID);
+    }
+    showToast('ওয়ার্কস্পেস সফলভাবে মুছে ফেলা হয়েছে।', 'info');
+  };
+
+  const handleMasterBackupRestored = async (
+    restoredWorkspaces: BuildingWorkspace[],
+    primaryDb?: AppDatabase
+  ) => {
+    setWorkspaces(restoredWorkspaces);
+    if (activeWorkspaceId === PRIMARY_WORKSPACE_ID && primaryDb) {
+      const normalized = normalizeStoredDatabase(primaryDb, true);
+      if (normalized) {
+        setDatabase(normalized);
+      }
+    } else {
+      const stillExists = restoredWorkspaces.some((w) => w.id === activeWorkspaceId);
+      const nextWsId = stillExists ? activeWorkspaceId : PRIMARY_WORKSPACE_ID;
+      setActiveWorkspaceId(nextWsId);
+      setActiveWorkspaceIdState(nextWsId);
+      const loaded = await loadWorkspaceDbAsync(nextWsId);
+      const normalized = loaded
+        ? normalizeStoredDatabase(loaded, nextWsId === PRIMARY_WORKSPACE_ID)
+        : null;
+      if (normalized) {
+        setDatabase(normalized);
+      }
+    }
+    showToast('মাস্টার ব্যাকআপ রিস্টোর সম্পন্ন হয়েছে!', 'success');
   };
 
   // Handler: Save Dining Sub-Meter Record
@@ -1010,6 +1320,17 @@ export default function App() {
   };
 
   const confirmExecuteResetAllToZero = async () => {
+    if (!isPrimaryWorkspace && activeWorkspace) {
+      const freshWsDb = createIsolatedEmptyDatabase(
+        activeWorkspace,
+        database.rooms.length || 10,
+        Math.max(...database.rooms.map((r) => r.floor), 2),
+        database.settings.defaultUnitRate || 12
+      );
+      commitAndSync(() => freshWsDb, 'সকল টাকার অংক শূন্য (০)');
+      setShowResetConfirmModal(false);
+      return;
+    }
     const fresh = getFreshEmptyDatabase();
     commitAndSync(() => fresh, 'সকল টাকার অংক শূন্য (০)', { type: 'reset-all' });
     try {
@@ -1045,10 +1366,14 @@ export default function App() {
         onOpenUserLogin={handleOpenUserLogin}
         onLogoutAdmin={() => {
           logoutAdmin();
+          setActiveWorkspaceId(PRIMARY_WORKSPACE_ID);
+          setActiveWorkspaceIdState(PRIMARY_WORKSPACE_ID);
           setDatabase(getFreshEmptyDatabase());
         }}
         onLogoutUser={() => {
           logoutUser();
+          setActiveWorkspaceId(PRIMARY_WORKSPACE_ID);
+          setActiveWorkspaceIdState(PRIMARY_WORKSPACE_ID);
           setDatabase(getFreshEmptyDatabase());
         }}
         authSession={authSession}
@@ -1059,6 +1384,10 @@ export default function App() {
             ? database.settings.landlordTitle
             : 'কর্তৃপক্ষ'
         }
+        logoDataUrl={database.settings.logoDataUrl}
+        roomCount={database.rooms.length}
+        isPrimaryWorkspace={isPrimaryWorkspace}
+        onOpenWorkspaces={() => setShowWorkspaceModal(true)}
         isOwner={isMainAdmin}
         isSyncing={isSyncing}
       />
@@ -1154,6 +1483,7 @@ export default function App() {
               settings={database.settings}
               onSaveRoom={handleSaveRoom}
               onDeleteRoomTenant={handleDeleteRoomTenant}
+              onDeleteRoom={handleDeleteRoom}
               onOpenNewBill={handleOpenNewBill}
               isOwner={isMainAdmin}
               onOpenAdminPin={handleOpenAdminLogin}
@@ -1290,14 +1620,21 @@ export default function App() {
         {showSettingsBackup && isMainAdmin && (
           <BackupModal
             database={database}
+            activeWorkspace={activeWorkspace}
+            isPrimaryWorkspace={isPrimaryWorkspace}
             onRestoreDatabase={(newDb) => {
               commitAndSync(() => newDb, 'ডাটাবেজ রিস্টোর', { type: 'full' });
             }}
+            onMasterBackupRestored={handleMasterBackupRestored}
             onUpdateSettings={(newSettings) => {
               commitAndSync((prev) => ({ ...prev, settings: newSettings }), 'সেটিংস আপডেট', {
                 type: 'settings',
                 settings: newSettings,
               });
+            }}
+            onOpenWorkspaces={() => {
+              setShowSettingsBackup(false);
+              setShowWorkspaceModal(true);
             }}
             onClose={() => setShowSettingsBackup(false)}
             onResetAllToZero={handleResetAllToZero}
@@ -1308,6 +1645,12 @@ export default function App() {
             firebaseUserEmail={firebaseUser?.email}
             isFirebaseAdmin={isFirebaseAdmin}
             onMigrateLegacyToCloud={async () => {
+              if (!isPrimaryWorkspace) {
+                return {
+                  success: false,
+                  message: 'নতুন বিল্ডিং ওয়ার্কস্পেস আলাদা লোকালে/JSON ব্যাকআপে সংরক্ষিত থাকে। মূল আলম খান বিল্ডিংয়ে ক্লাউড মাইগ্রেশন চালু রয়েছে।',
+                };
+              }
               const res = await runLegacyMigrationToFirestore(database);
               if (!res) {
                 return {
@@ -1322,6 +1665,19 @@ export default function App() {
                   : 'পুরোনো ডেটা যাচাই সম্পন্ন — সব তথ্য আগেই Firestore ক্লাউডে নিরাপদে রয়েছে!',
               };
             }}
+          />
+        )}
+
+        {showWorkspaceModal && isMainAdmin && (
+          <WorkspaceManagerModal
+            workspaces={workspaces}
+            activeWorkspaceId={activeWorkspaceId}
+            isDeveloper={isMainAdmin}
+            onSwitchWorkspace={handleSwitchWorkspace}
+            onCreateWorkspace={handleCreateWorkspace}
+            onUpdateWorkspace={handleUpdateWorkspace}
+            onDeleteWorkspace={handleDeleteWorkspace}
+            onClose={() => setShowWorkspaceModal(false)}
           />
         )}
       </Suspense>
@@ -1460,46 +1816,108 @@ export default function App() {
             onSubmitPayment={handlePaymentSubmit}
           />
         )}
+
+        {showDeveloperModal && (
+          <DeveloperProfileModal onClose={() => setShowDeveloperModal(false)} />
+        )}
       </Suspense>
 
       {/* Footer */}
       <footer className="no-print mt-auto py-5 border-t border-slate-200 bg-white text-center text-xs text-slate-500">
-        <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="font-bold text-slate-700">{database.settings.buildingName}</span>
-            <span>·</span>
-            <span>
-              {database.settings.landlordTitle && !database.settings.landlordTitle.includes('পরিচালক')
-                ? database.settings.landlordTitle
-                : 'কর্তৃপক্ষ'}: {database.settings.landlordName}
-            </span>
+        <div className="max-w-7xl mx-auto px-4 space-y-3">
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+              <span className="font-extrabold text-slate-900 tracking-tight">{APP_BRAND_NAME}</span>
+              <span>·</span>
+              <span className="font-bold text-slate-700">{database.settings.buildingName}</span>
+              <span>·</span>
+              <span>
+                {database.settings.landlordTitle && !database.settings.landlordTitle.includes('পরিচালক')
+                  ? database.settings.landlordTitle
+                  : 'কর্তৃপক্ষ'}: {database.settings.landlordName}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <span>{toBnDigits(database.rooms.length)}টি রুম</span>
+              <span>·</span>
+              <button
+                type="button"
+                onClick={() => setShowDeveloperModal(true)}
+                className="text-slate-900 hover:text-emerald-700 hover:underline font-bold"
+              >
+                About / ডেভেলপার প্রোফাইল
+              </button>
+              <span>·</span>
+              <button
+                type="button"
+                onClick={() => setShowHelpModal(true)}
+                className="text-emerald-700 hover:underline font-bold"
+              >
+                ২৪/৭ হেল্প ও অভিযোগ
+              </button>
+              <span>·</span>
+              <button
+                type="button"
+                onClick={() => setShowShareModal(true)}
+                className="text-sky-700 hover:underline font-semibold"
+              >
+                লাইভ শেয়ার
+              </button>
+              {isMainAdmin && (
+                <>
+                  <span>·</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSettingsBackup(true)}
+                    className="text-blue-700 hover:underline font-medium"
+                  >
+                    ব্যাকআপ ডাউনলোড
+                  </button>
+                </>
+              )}
+            </div>
           </div>
-          <div className="flex items-center gap-3">
-            <span>২য়–৭ম তলার ৩৫টি রুমের লাইভ ভাড়া ও ডাইনিং বিদ্যুৎ সফটওয়্যার</span>
-            <button
-              onClick={() => setShowHelpModal(true)}
-              className="text-emerald-700 hover:underline font-bold"
-            >
-              ২৪/৭ হেল্প ও অভিযোগ
-            </button>
-            <span>·</span>
-            <button
-              onClick={() => setShowShareModal(true)}
-              className="text-sky-700 hover:underline font-semibold"
-            >
-              লাইভ শেয়ার
-            </button>
-            {isMainAdmin && (
-              <>
-                <span>·</span>
-                <button
-                  onClick={() => setShowSettingsBackup(true)}
-                  className="text-blue-700 hover:underline font-medium"
-                >
-                  ব্যাকআপ ডাউনলোড
-                </button>
-              </>
-            )}
+
+          {/* Permanent Protected Developer Credit (visible across all workspaces & clean templates) */}
+          <div className="pt-2.5 border-t border-slate-100 flex flex-col md:flex-row items-center justify-between gap-2 text-[11px] text-slate-600">
+            <div className="flex flex-wrap items-center justify-center md:justify-start gap-x-2 gap-y-1">
+              <span>
+                {DEVELOPER_PROFILE.roleLabel}:{' '}
+                <strong className="text-slate-900">{DEVELOPER_PROFILE.fullName}</strong>
+              </span>
+              <span className="hidden sm:inline text-slate-300">|</span>
+              <span>জন্মতারিখ: {DEVELOPER_PROFILE.birthDate}</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+              <a
+                href={`tel:${DEVELOPER_PROFILE.phone}`}
+                className="font-mono font-semibold text-emerald-700 hover:underline"
+              >
+                ফোন: {DEVELOPER_PROFILE.phone}
+              </a>
+              <a
+                href={`mailto:${DEVELOPER_PROFILE.email}`}
+                className="font-medium text-sky-700 hover:underline"
+              >
+                {DEVELOPER_PROFILE.email}
+              </a>
+              <a
+                href={DEVELOPER_PROFILE.facebookUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-blue-700 hover:underline"
+              >
+                Facebook
+              </a>
+              <a
+                href={DEVELOPER_PROFILE.tiktokUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-slate-800 hover:underline"
+              >
+                TikTok ({DEVELOPER_PROFILE.tiktokHandle})
+              </a>
+            </div>
           </div>
         </div>
       </footer>

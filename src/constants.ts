@@ -1,7 +1,30 @@
 import { Room, BuildingSettings, AppDatabase } from './types';
 
 export const STORAGE_KEY = 'house35_joint_meter_hridoy_v1';
-export const APP_NAME = 'আলম খান';
+export const APP_NAME = 'HR-HRIDOY';
+export const APP_BRAND_NAME = 'HR-HRIDOY';
+export const DEVELOPER_NAME = 'HRIDOY';
+export const DEVELOPER_NAME_BN = 'হৃদয়';
+export const DEVELOPER_PROFILE = Object.freeze({
+  brandName: 'HR-HRIDOY',
+  roleLabel: 'ডেভেলপার ও স্বত্বাধিকারী',
+  fullName: 'মোঃ হৃদয় সরকার রিফাত (HRIDOY)',
+  shortName: 'HRIDOY',
+  nameBn: 'হৃদয়',
+  birthDate: '২ মার্চ ২০০৪',
+  birthDateIso: '2004-03-02',
+  phone: '01939022271',
+  email: 'hridoyrifat754@gmail.com',
+  facebookUrl: 'https://www.facebook.com/HridoyHr121',
+  tiktokHandle: '@hridoy5096',
+  tiktokUrl: 'https://www.tiktok.com/@hridoy5096',
+});
+export const PRIMARY_WORKSPACE_ID = 'ws-alam-khan-primary';
+export const DEFAULT_PRIMARY_BUILDING_NAME = 'আলম খান বিল্ডিং';
+export const DEFAULT_PRIMARY_BUILDING_ADDRESS = 'জরুন বাজার, কোনাবাড়ী, গাজীপুর';
+export const WASTE_BILL_LABEL = 'ময়লার বিল';
+export const WASTE_BILL_SHORT_LABEL = 'ময়লা';
+export const JOINT_WASTE_NOTE_PRESETS = ['৯-১০', '১১-১২', '১৭-১৮', '২১-২২', '২৯-৩০'];
 export const APP_LOGO = '/assets/aistudio/Gemini_Generated_Image_dh5p3odh5p3odh5p_10534da2.jpeg';
 export const SUPPORT_PHONES = ['01939022271', '09638194963'];
 export const SUPPORT_PHONES_DISPLAY = '01939022271/09638194963';
@@ -56,6 +79,7 @@ export const ROOM_FLOOR_MAP: Record<number, number> = {
 export const FLOORS_LIST = [2, 3, 4, 5, 6, 7];
 
 export const FLOOR_NAMES_BN: Record<number, string> = {
+  1: '১ম তলা / নিচতলা',
   2: '২য় তলা',
   3: '৩য় তলা',
   4: '৪র্থ তলা',
@@ -63,6 +87,12 @@ export const FLOOR_NAMES_BN: Record<number, string> = {
   6: '৬ষ্ঠ তলা',
   7: '৭ম তলা / ছাদ',
 };
+
+export function getFloorNameBn(floor: number): string {
+  const num = Number(floor) || 1;
+  if (FLOOR_NAMES_BN[num]) return FLOOR_NAMES_BN[num];
+  return `${toBnDigits(num)} তলা`;
+}
 
 export interface RoomUnitGroup {
   id: string;
@@ -132,7 +162,7 @@ export const JOINT_GROUPS: JointGroupMeta[] = [
 
 export const DEFAULT_SETTINGS: BuildingSettings = {
   buildingName: 'আলম খান বিল্ডিং',
-  buildingAddress: 'ঢাকা, বাংলাদেশ',
+  buildingAddress: 'জরুন বাজার, কোনাবাড়ী, গাজীপুর',
   landlordName: 'হৃদয়',
   landlordTitle: 'কর্তৃপক্ষ',
   landlordPhone: '01939022271 / 09638194963',
@@ -140,6 +170,8 @@ export const DEFAULT_SETTINGS: BuildingSettings = {
   nagadNumber: '01304600121',
   defaultUnitRate: 12,
   useBengaliDigits: true,
+  workspaceId: PRIMARY_WORKSPACE_ID,
+  wasteLabel: WASTE_BILL_LABEL,
 };
 
 // Helper: Convert English digits to Bengali numerals

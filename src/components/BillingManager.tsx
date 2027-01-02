@@ -11,12 +11,16 @@ import {
   formatCurrency,
   formatNum,
   formatMonthName,
-  FLOOR_NAMES_BN,
+  getFloorNameBn,
   ROOM_UNIT_GROUPS,
   RoomUnitGroup,
   getRoomUnitGroup,
   JOINT_GROUPS,
+  JOINT_WASTE_NOTE_PRESETS,
+  WASTE_BILL_LABEL,
+  WASTE_BILL_SHORT_LABEL,
 } from '../constants';
+import { getTotalElectricity, getWasteAmount } from '../types';
 import {
   Receipt,
   Printer,
@@ -89,6 +93,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
   authSession,
 }) => {
   const useBn = settings.useBengaliDigits;
+  const wasteLabel = settings.wasteLabel || WASTE_BILL_LABEL;
 
   // Mode toggle: Single room OR Admin Unit-wise separate billing
   const [billingMode, setBillingMode] = useState<'room' | 'unit'>('room');
@@ -453,7 +458,7 @@ export const BillingManager: React.FC<BillingManagerProps> = ({
     const text = `*বাড়ি ভাড়া ও বিদ্যুৎ বিলের রশিদ*
 ${settings.buildingName}
 ------------------------------------
-রুম: ${b.roomNo} (${FLOOR_NAMES_BN[b.floor]})
+রুম: ${b.roomNo} (${getFloorNameBn(b.floor)})
 ভাড়াটিয়া: ${b.tenantName}
 মাস: ${formatMonthName(b.month, useBn)}
 
@@ -461,7 +466,8 @@ ${settings.buildingName}
 ২. নিজস্ব বিদ্যুৎ (${formatNum(b.units, useBn)} ইউনিট): ${formatCurrency(b.electricityCost, useBn)}
    [আগের রিডিং: ${formatNum(b.prev, useBn)} | বর্তমান: ${formatNum(b.now, useBn)}]
 ৩. ডাইনিং মিটার ভাগ: ${formatCurrency(b.sharedElectricity, useBn)}${diningDetails ? `\n${diningDetails}` : ''}
-${b.other > 0 ? `৪. অন্যান্য (${b.note || 'সার্ভিস চার্জ'}): ${formatCurrency(b.other, useBn)}\n` : b.note ? `নোটিশ: ${b.note}\n` : ''}
+   মোট বিদ্যুৎ বিল (নিজস্ব + ডাইনিং): ${formatCurrency(getTotalElectricity(b), useBn)}
+৪. ${wasteLabel}${b.note ? ` (${b.note})` : ''}: ${formatCurrency(getWasteAmount(b), useBn)}
 ------------------------------------
 *সর্বমোট বিল: ${formatCurrency(b.total, useBn)}*
 ------------------------------------
@@ -574,7 +580,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  রুম নির্বাচন করুন (১–৩৫)
+                  রুম নির্বাচন করুন (মোট {formatNum(rooms.length, useBn)}টি)
                 </label>
                 <select
                   value={selectedRoomNo}
@@ -582,9 +588,9 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 font-bold bg-white"
                   required
                 >
-                  {rooms.map((r) => (
+                  {[...rooms].sort((a, b) => a.floor - b.floor || a.no - b.no).map((r) => (
                     <option key={r.id} value={r.no}>
-                      রুম {r.no} — {r.name || 'খালি'} ({FLOOR_NAMES_BN[r.floor]})
+                      রুম {r.no} — {r.name || 'খালি'} ({getFloorNameBn(r.floor)})
                     </option>
                   ))}
                 </select>
@@ -687,11 +693,11 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
               </div>
             </div>
 
-            {/* Other charges and payment entry */}
+            {/* Waste bill and joint note entry */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  অন্যান্য চার্জ (টাকা)
+                  {wasteLabel} (টাকা)
                 </label>
                 <input
                   type="number"
@@ -705,15 +711,27 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  অন্যান্য চার্জের বিবরণ / নোটিশ
+                  যৌথ {WASTE_BILL_SHORT_LABEL} নোট / বিবরণ
                 </label>
                 <input
                   type="text"
-                  placeholder="যেমন: পানির বিল / ভাড়াটিয়ার জন্য নোটিশ"
+                  placeholder="যেমন: যৌথ: ৯-১০ বা নোটিশ"
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
+                <div className="flex flex-wrap gap-1 mt-1">
+                  {JOINT_WASTE_NOTE_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setNote(`যৌথ ময়লা: ${preset}`)}
+                      className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-semibold"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div>
@@ -775,10 +793,13 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                 <span>নিজস্ব বিদ্যুৎ {formatCurrency(electricityCost, useBn)}</span>
                 <span>+</span>
                 <span>ডাইনিং মিটার {formatCurrency(sharedElectricity, useBn)}</span>
+                <span className="font-semibold text-blue-800">
+                  (মোট বিদ্যুৎ {formatCurrency(electricityCost + sharedElectricity, useBn)})
+                </span>
                 {other > 0 && (
                   <>
                     <span>+</span>
-                    <span>অন্যান্য {formatCurrency(other, useBn)}</span>
+                    <span>{wasteLabel} {formatCurrency(other, useBn)}</span>
                   </>
                 )}
                 <span>=</span>
@@ -828,14 +849,14 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                     <optgroup label="ইউনিট / জোড়া (২টি রুম আলাদা বিল)">
                       {ALL_BILLING_UNITS.filter((u) => u.type === 'unit').map((u) => (
                         <option key={u.id} value={u.id}>
-                          {u.label} ({FLOOR_NAMES_BN[u.floor]})
+                          {u.label} ({getFloorNameBn(u.floor)})
                         </option>
                       ))}
                     </optgroup>
                     <optgroup label="সিঙ্গেল রুম ইউনিট">
                       {ALL_BILLING_UNITS.filter((u) => u.type === 'single').map((u) => (
                         <option key={u.id} value={u.id}>
-                          {u.label} ({FLOOR_NAMES_BN[u.floor]})
+                          {u.label} ({getFloorNameBn(u.floor)})
                         </option>
                       ))}
                     </optgroup>
@@ -942,7 +963,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                   <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200">
                     <div>
                       <span className="text-sm font-bold text-slate-900">
-                        রুম {formatNum(p.roomNo, useBn)} ({FLOOR_NAMES_BN[p.room?.floor || currentUnit.floor]})
+                        রুম {formatNum(p.roomNo, useBn)} ({getFloorNameBn(p.room?.floor || currentUnit.floor)})
                       </span>
                       <div className="text-xs text-slate-600 font-medium">
                         ভাড়াটিয়া: <strong>{p.room?.name || 'খালি রুম'}</strong> · ভাড়া:{' '}
@@ -1008,7 +1029,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
                     <div>
-                      <label className="block font-semibold text-slate-700 mb-1">অন্যান্য (৳):</label>
+                      <label className="block font-semibold text-slate-700 mb-1">{wasteLabel} (৳):</label>
                       <input
                         type="number"
                         min="0"
@@ -1021,10 +1042,10 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                       />
                     </div>
                     <div>
-                      <label className="block font-semibold text-slate-700 mb-1">বিবরণ / নোটিশ:</label>
+                      <label className="block font-semibold text-slate-700 mb-1">যৌথ নোট / বিবরণ:</label>
                       <input
                         type="text"
-                        placeholder="পানি/ময়লা বা নোটিশ..."
+                        placeholder="যেমন: যৌথ ৯-১০ বা নোটিশ..."
                         value={p.draft.note}
                         onChange={(e) => updateUnitDraft(p.roomNo, { note: e.target.value })}
                         className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
@@ -1116,10 +1137,10 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                 type="button"
                 onClick={onOpenMonthlyUtilitySheet}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-teal-700 hover:bg-teal-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
-                title="৩৫টি রুমের বিদ্যুৎ ও অন্যান্য চার্জের মাসিক বিল শিট PDF (বাড়ি ভাড়া ব্যতীত)"
+                title={`সকল ${formatNum(rooms.length, useBn)}টি রুমের ভাড়া, মোট বিদ্যুৎ ও ${wasteLabel} শিট PDF`}
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>৩৫ রুম বিল শিট PDF</span>
+                <span>{formatNum(rooms.length, useBn)} রুম বিল শিট PDF</span>
               </button>
             )}
             {/* Unit Filter Dropdown */}
@@ -1186,7 +1207,8 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                 <th className="py-2.5 px-3 text-right">ঘর ভাড়া</th>
                 <th className="py-2.5 px-3 text-right">নিজস্ব বিদ্যুৎ</th>
                 <th className="py-2.5 px-3 text-right">ডাইনিং মিটার</th>
-                <th className="py-2.5 px-3 text-right">অন্যান্য</th>
+                <th className="py-2.5 px-3 text-right text-blue-800">মোট বিদ্যুৎ</th>
+                <th className="py-2.5 px-3 text-right">{wasteLabel}</th>
                 <th className="py-2.5 px-3 text-right font-bold text-slate-900">মোট বিল</th>
                 <th className="py-2.5 px-3 text-right text-emerald-700 font-semibold">জমা</th>
                 <th className="py-2.5 px-3 text-right text-red-600 font-bold">বকেয়া</th>
@@ -1196,7 +1218,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
             <tbody className="divide-y divide-slate-100 font-medium">
               {filteredBills.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-8 text-center text-slate-500">
+                  <td colSpan={11} className="py-8 text-center text-slate-500">
                     {formatMonthName(month, useBn)} মাসে নির্বাচিত ফিল্টারে কোনো বিল পাওয়া যায়নি।
                   </td>
                 </tr>
@@ -1237,7 +1259,7 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                           )}
                         </div>
                         <span className="text-[10px] text-slate-500 block font-normal font-sans">
-                          {FLOOR_NAMES_BN[b.floor]}
+                          {getFloorNameBn(b.floor)}
                         </span>
                       </td>
 
@@ -1277,10 +1299,25 @@ ${settings.landlordName} (${settings.landlordTitle && !settings.landlordTitle.in
                         )}
                       </td>
 
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-blue-800">
                         {canView ? (
-                          b.other > 0 ? (
-                            formatCurrency(b.other, useBn)
+                          formatCurrency(getTotalElectricity(b), useBn)
+                        ) : (
+                          <span className="text-slate-400 font-sans">🔒</span>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                        {canView ? (
+                          getWasteAmount(b) > 0 ? (
+                            <div>
+                              <div>{formatCurrency(getWasteAmount(b), useBn)}</div>
+                              {b.note && (
+                                <div className="text-[9.5px] text-amber-800 font-sans truncate max-w-[110px]">
+                                  {b.note}
+                                </div>
+                              )}
+                            </div>
                           ) : (
                             '—'
                           )
